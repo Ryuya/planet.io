@@ -1,10 +1,12 @@
 'use strict';
 /* ============================================================
- * PLANET.io — 塊魂 × snake.io 風 惑星吸収ゲーム
+ * PLANET.io — 塊魂 × snake.io 風 3D 惑星吸収ゲーム (Three.js)
  *  - 小さな隕石から始まり、小物を吸収して成長
- *  - 吸収した物は表面にくっつき「オリジナル惑星」になる
+ *  - 吸収した物は球体の表面に 3D でくっつき「オリジナル惑星」になる
  *  - 大きい惑星の引力に捕まって着地、やがてその星ごと飲み込む
  *  - Bot がコールドスタートを埋める
+ *
+ * シミュレーションは平面 (x, y) で行い、3D では (x, 0, y) に配置する。
  * ============================================================ */
 
 // ---------- ユーティリティ ----------
@@ -19,11 +21,12 @@ const hypot = Math.hypot;
 const WORLD = { w: 14000, h: 10000 };
 const PLANET_COUNT = 10;
 const BOT_COUNT = 12;
-const FREE_DEBRIS_TARGET = 550;
+const FREE_DEBRIS_TARGET = 450;
 const GRAV_K = 150;            // 惑星表面での引力加速度
 const EAT_RATIO = 1.12;        // 相手よりこの倍率大きければ吸収できる
 const PLAYER_START_R = 12;
 const BLACKHOLE_R = 700;
+const MAX_STUCK = 40;          // 表面にくっつく小物の最大数
 
 const STAGES = [
   { r: 0,   name: 'いん石' },
@@ -48,22 +51,165 @@ const BOT_NAMES = [
   'ばくれつ星', 'まんまる', 'ホシクイ', 'ブラッくん', 'イオりん', 'テラフォ',
 ];
 
-const PLAYER_COLORS = ['#6ec6ff', '#ff8a80', '#b9f6ca', '#ffd180', '#ea80fc', '#8c9eff', '#a7ffeb', '#ffff8d'];
+const PLAYER_COLORS = [0x6ec6ff, 0xff8a80, 0xb9f6ca, 0xffd180, 0xea80fc, 0x8c9eff, 0xa7ffeb, 0xffff8d];
 
-// ---------- キャンバス ----------
+// ---------- Three.js セットアップ ----------
 const canvas = document.getElementById('game');
-const ctx = canvas.getContext('2d');
-let viewW = 0, viewH = 0, dpr = 1;
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(clamp(window.devicePixelRatio || 1, 1, 2));
 
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x05060f);
+scene.fog = new THREE.Fog(0x05060f, 6000, 16000);
+
+const cam3 = new THREE.PerspectiveCamera(58, 1, 2, 30000);
+scene.add(new THREE.AmbientLight(0x8899cc, 0.55));
+const sun = new THREE.DirectionalLight(0xffffff, 0.95);
+sun.position.set(0.4, 1, 0.35);
+scene.add(sun);
+
+let viewW = 0, viewH = 0;
 function resize() {
-  dpr = Math.min(window.devicePixelRatio || 1, 2);
   viewW = window.innerWidth;
   viewH = window.innerHeight;
-  canvas.width = viewW * dpr;
-  canvas.height = viewH * dpr;
+  renderer.setSize(viewW, viewH, false);
+  cam3.aspect = viewW / viewH;
+  cam3.updateProjectionMatrix();
 }
 window.addEventListener('resize', resize);
 resize();
+
+// ---------- テクスチャ生成 ----------
+const texCache = new Map();
+
+function emojiMaterial(emoji) {
+  const key = 'e:' + emoji;
+  if (texCache.has(key)) return texCache.get(key);
+  const c = document.createElement('canvas');
+  c.width = c.height = 128;
+  const g = c.getContext('2d');
+  g.font = '100px sans-serif';
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  g.fillText(emoji, 64, 72);
+  const tex = new THREE.CanvasTexture(c);
+  const mat = new THREE.SpriteMaterial({ map: tex, transparent: true });
+  texCache.set(key, mat);
+  return mat;
+}
+
+function glowMaterial(color) {
+  const key = 'g:' + color;
+  if (texCache.has(key)) return texCache.get(key);
+  const c = document.createElement('canvas');
+  c.width = c.height = 128;
+  const g = c.getContext('2d');
+  const grad = g.createRadialGradient(64, 64, 4, 64, 64, 64);
+  grad.addColorStop(0, 'rgba(255,255,255,1)');
+  grad.addColorStop(0.35, colorToRgba(color, 0.6));
+  grad.addColorStop(1, colorToRgba(color, 0));
+  g.fillStyle = grad;
+  g.fillRect(0, 0, 128, 128);
+  const tex = new THREE.CanvasTexture(c);
+  const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false });
+  texCache.set(key, mat);
+  return mat;
+}
+
+function colorToRgba(hex, a) {
+  return `rgba(${(hex >> 16) & 255},${(hex >> 8) & 255},${hex & 255},${a})`;
+}
+
+function planetTexture(hue) {
+  const c = document.createElement('canvas');
+  c.width = 256; c.height = 128;
+  const g = c.getContext('2d');
+  const grad = g.createLinearGradient(0, 0, 0, 128);
+  grad.addColorStop(0, `hsl(${hue}, 55%, 62%)`);
+  grad.addColorStop(0.5, `hsl(${hue}, 55%, 50%)`);
+  grad.addColorStop(1, `hsl(${hue + 25}, 50%, 38%)`);
+  g.fillStyle = grad;
+  g.fillRect(0, 0, 256, 128);
+  // まだら模様とクレーター
+  for (let i = 0; i < 26; i++) {
+    g.fillStyle = `hsla(${hue + rand(-30, 30)}, 50%, ${rand(28, 68)}%, ${rand(0.12, 0.3)})`;
+    g.beginPath();
+    g.ellipse(rand(0, 256), rand(0, 128), rand(8, 42), rand(5, 18), 0, 0, TAU);
+    g.fill();
+  }
+  const tex = new THREE.CanvasTexture(c);
+  return tex;
+}
+
+function nameSprite(name) {
+  const c = document.createElement('canvas');
+  const g = c.getContext('2d');
+  const fs = 44;
+  g.font = `bold ${fs}px sans-serif`;
+  const w = Math.ceil(g.measureText(name).width) + 24;
+  c.width = w; c.height = fs + 20;
+  g.font = `bold ${fs}px sans-serif`;
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  g.lineWidth = 8;
+  g.strokeStyle = 'rgba(0,0,0,0.7)';
+  g.strokeText(name, w / 2, c.height / 2);
+  g.fillStyle = 'rgba(255,255,255,0.95)';
+  g.fillText(name, w / 2, c.height / 2);
+  const tex = new THREE.CanvasTexture(c);
+  const spr = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false }));
+  spr.userData.aspect = w / c.height;
+  return spr;
+}
+
+// 共有ジオメトリ
+const sphereGeo = new THREE.SphereGeometry(1, 40, 26);
+
+const _hslCtx = document.createElement('canvas').getContext('2d');
+const _hslCache = new Map();
+function hslToHex(h, s, l) {
+  const key = `${h | 0},${s},${l}`;
+  if (_hslCache.has(key)) return _hslCache.get(key);
+  _hslCtx.fillStyle = `hsl(${h}, ${s}%, ${l}%)`;
+  const v = parseInt(_hslCtx.fillStyle.slice(1), 16); // #rrggbb に正規化される
+  _hslCache.set(key, v);
+  return v;
+}
+
+// ---------- 背景（星・星雲・世界の境界） ----------
+(function makeBackground() {
+  const pts = [];
+  for (let i = 0; i < 2400; i++) {
+    pts.push(
+      rand(-3000, WORLD.w + 3000),
+      Math.random() < 0.75 ? rand(-4500, -500) : rand(1200, 5000),
+      rand(-3000, WORLD.h + 3000)
+    );
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+  const stars = new THREE.Points(geo, new THREE.PointsMaterial({ color: 0xffffff, size: 9, transparent: true, opacity: 0.85, fog: false }));
+  scene.add(stars);
+
+  // 星雲
+  for (let i = 0; i < 7; i++) {
+    const hue = pick([220, 260, 290, 200, 320]);
+    const spr = new THREE.Sprite(glowMaterial(hslToHex(hue, 70, 45)).clone());
+    spr.material.opacity = 0.16;
+    spr.position.set(rand(0, WORLD.w), rand(-5000, -2500), rand(0, WORLD.h));
+    const s = rand(3000, 6000);
+    spr.scale.set(s, s, 1);
+    scene.add(spr);
+  }
+
+  // 世界の境界線
+  const b = new THREE.BufferGeometry().setFromPoints([
+    new THREE.Vector3(0, 0, 0), new THREE.Vector3(WORLD.w, 0, 0),
+    new THREE.Vector3(WORLD.w, 0, WORLD.h), new THREE.Vector3(0, 0, WORLD.h),
+    new THREE.Vector3(0, 0, 0),
+  ]);
+  scene.add(new THREE.Line(b, new THREE.LineBasicMaterial({ color: 0x4a5ac0, transparent: true, opacity: 0.5 })));
+})();
 
 // ---------- サウンド ----------
 let audioCtx = null, muted = false;
@@ -71,6 +217,7 @@ function initAudio() {
   if (!audioCtx) {
     try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { /* 無音環境 */ }
   }
+  if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
 }
 function beep(freq, dur, type = 'sine', vol = 0.08) {
   if (!audioCtx || muted) return;
@@ -95,16 +242,20 @@ let movers = [];   // プレイヤー + Bot
 let particles = [];
 let player = null;
 let gameState = 'menu'; // menu | playing | dead
-let camera = { x: WORLD.w / 2, y: WORLD.h / 2, scale: 0.5 };
 let playTime = 0;
 let apexAnnounced = false;
+const camFollow = { x: WORLD.w / 2, y: WORLD.h / 2, dist: 900 };
 
 // ---------- 入力 ----------
 const pointer = { x: 0, y: 0, down: false };
 let keyBoost = false;
+let isTouch = false;
 
 canvas.addEventListener('pointermove', e => { pointer.x = e.clientX; pointer.y = e.clientY; });
-canvas.addEventListener('pointerdown', e => { pointer.x = e.clientX; pointer.y = e.clientY; pointer.down = true; initAudio(); });
+canvas.addEventListener('pointerdown', e => {
+  pointer.x = e.clientX; pointer.y = e.clientY; pointer.down = true;
+  initAudio();
+});
 window.addEventListener('pointerup', () => { pointer.down = false; });
 window.addEventListener('keydown', e => {
   if (e.code === 'Space') { keyBoost = true; e.preventDefault(); }
@@ -112,50 +263,37 @@ window.addEventListener('keydown', e => {
 });
 window.addEventListener('keyup', e => { if (e.code === 'Space') keyBoost = false; });
 
-// タッチ用ブーストボタン
 const boostBtn = document.getElementById('boostBtn');
 let btnBoost = false;
-let isTouch = false;
 window.addEventListener('touchstart', () => {
   if (!isTouch) { isTouch = true; if (gameState === 'playing') boostBtn.classList.remove('hidden'); }
 }, { passive: true });
-boostBtn.addEventListener('pointerdown', e => { btnBoost = true; boostBtn.classList.add('pressed'); e.stopPropagation(); });
+boostBtn.addEventListener('pointerdown', e => { btnBoost = true; boostBtn.classList.add('pressed'); e.stopPropagation(); e.preventDefault(); });
 window.addEventListener('pointerup', () => { btnBoost = false; boostBtn.classList.remove('pressed'); });
 
-// ---------- 座標変換 ----------
+// 画面座標 → 平面 y=0 上のワールド座標
+const raycaster = new THREE.Raycaster();
+const ndc = new THREE.Vector2();
 function screenToWorld(sx, sy) {
-  return {
-    x: camera.x + (sx - viewW / 2) / camera.scale,
-    y: camera.y + (sy - viewH / 2) / camera.scale,
-  };
+  ndc.set((sx / viewW) * 2 - 1, -(sy / viewH) * 2 + 1);
+  raycaster.setFromCamera(ndc, cam3);
+  const o = raycaster.ray.origin, d = raycaster.ray.direction;
+  if (Math.abs(d.y) < 1e-6) return { x: camFollow.x, y: camFollow.y };
+  const t = -o.y / d.y;
+  return { x: o.x + d.x * t, y: o.z + d.z * t };
 }
 
 // ---------- 生成 ----------
-function makeCraters(r) {
-  const n = 3 + ((Math.random() * 4) | 0);
-  const list = [];
-  for (let i = 0; i < n; i++) {
-    const a = rand(0, TAU), d = rand(0.15, 0.75);
-    list.push({ x: Math.cos(a) * d, y: Math.sin(a) * d, s: rand(0.08, 0.22) });
-  }
-  return list;
-}
-
 function spawnPlanet(r, x, y) {
   const hue = rand(0, 360);
   const p = {
     x, y, r,
-    baseR: r,
     hue,
-    color: `hsl(${hue}, 55%, 55%)`,
-    dark: `hsl(${hue}, 55%, 32%)`,
-    craters: makeCraters(r),
     ring: Math.random() < 0.35,
     ringHue: rand(0, 360),
     dead: false,
   };
   planets.push(p);
-  // 表面に小物を配置
   const count = Math.round(r / 10) + 10;
   for (let i = 0; i < count; i++) {
     const tier = r > 350 && Math.random() < 0.25 ? 2 : (Math.random() < 0.35 ? 1 : 0);
@@ -172,7 +310,6 @@ function spawnPlanet(r, x, y) {
       y: clamp(p.y + Math.sin(a) * d, 60, WORLD.h - 60),
       r: rand(t.rMin, t.rMax),
       emoji: pick(t.emojis),
-      ang: a,
       dead: false,
     });
   }
@@ -183,13 +320,12 @@ function spawnDebrisOnPlanet(p, tier) {
   const t = DEBRIS_TIERS[tier];
   const dr = rand(t.rMin, t.rMax);
   const a = rand(0, TAU);
-  const d = p.r + dr * 0.7;
+  const d = p.r + dr * 0.9;
   debris.push({
     x: p.x + Math.cos(a) * d,
     y: p.y + Math.sin(a) * d,
     r: dr,
     emoji: pick(t.emojis),
-    ang: a,
     dead: false,
   });
 }
@@ -203,7 +339,6 @@ function spawnFreeDebris() {
     y: rand(100, WORLD.h - 100),
     r: rand(t.rMin, t.rMax),
     emoji: pick(t.emojis),
-    ang: rand(0, TAU),
     dead: false,
   });
 }
@@ -226,17 +361,17 @@ function createMover(opts) {
     x: opts.x, y: opts.y,
     vx: 0, vy: 0,
     r: opts.r,
-    color: opts.color || pick(PLAYER_COLORS),
+    color: opts.color != null ? opts.color : pick(PLAYER_COLORS),
     name: opts.name,
     bot: !!opts.bot,
-    stuck: [],           // 表面にくっついた小物 {emoji, ang, fr, size}
-    spin: rand(0, TAU),
+    stuck: [],           // {emoji, dir(単位ベクトル3D), size}
     targetX: opts.x, targetY: opts.y,
     boost: false,
-    protect: 3,          // 無敵時間（秒）
+    protect: 3,
     dead: false,
     maxR: opts.r,
     eaten: 0,
+    stage: null,
     ai: { decideAt: 0, wanderX: opts.x, wanderY: opts.y },
   };
   movers.push(m);
@@ -244,7 +379,6 @@ function createMover(opts) {
 }
 
 function spawnPointNearSmallPlanet(selfR) {
-  // 小さめの惑星の表面付近、かつ大きな敵から離れた場所
   const sorted = planets.filter(p => !p.dead).sort((a, b) => a.r - b.r);
   const candidates = sorted.slice(0, Math.max(3, sorted.length >> 1));
   let fallback = null;
@@ -308,24 +442,36 @@ function grow(m, gainedMass) {
   if (m.r > m.maxR) m.maxR = m.r;
 }
 
+function randomDir3() {
+  // 球面上の一様乱数
+  const z = rand(-1, 1), a = rand(0, TAU), s = Math.sqrt(1 - z * z);
+  return new THREE.Vector3(s * Math.cos(a), z, s * Math.sin(a));
+}
+
 function addStuck(m, emoji, size) {
   m.stuck.push({
     emoji,
-    ang: rand(0, TAU),
-    fr: rand(0.55, 0.95),
+    dir: randomDir3(),
     size: clamp(size * 1.7, 6, m.r * 0.8),
+    _spr: null,
   });
-  if (m.stuck.length > 48) m.stuck.splice(0, m.stuck.length - 48);
+  if (m.stuck.length > MAX_STUCK) {
+    const removed = m.stuck.splice(0, m.stuck.length - MAX_STUCK);
+    for (const s of removed) if (s._spr) detachSprite(s._spr);
+  }
 }
 
 function burst(x, y, color, n, speed) {
   for (let i = 0; i < n; i++) {
-    const a = rand(0, TAU), s = rand(speed * 0.3, speed);
+    if (particles.length > 220) break;
+    const a = rand(0, TAU);
+    const s = rand(speed * 0.3, speed);
     particles.push({
-      x, y,
-      vx: Math.cos(a) * s, vy: Math.sin(a) * s,
+      x, y, h: rand(-20, 40),
+      vx: Math.cos(a) * s, vy: Math.sin(a) * s, vh: rand(-40, 120),
       life: rand(0.3, 0.8), age: 0,
-      size: rand(2, 5), color,
+      size: rand(6, 16), color,
+      _spr: null,
     });
   }
 }
@@ -336,7 +482,7 @@ function stageOf(r) {
   return s;
 }
 
-// ---------- 更新 ----------
+// ---------- 更新（シミュレーションは 2D 平面） ----------
 function maxSpeedFor(r) {
   return 300 * Math.pow(40 / (40 + r), 0.45);
 }
@@ -352,16 +498,11 @@ function updateMover(m, dt) {
   const boosting = m.boost && m.r > PLAYER_START_R * 0.9;
   if (boosting) {
     maxV *= 1.75;
-    // ブーストは質量を消費
     const loss = massOf(m.r) * 0.10 * dt;
     m.r = radiusFromMass(Math.max(massOf(PLAYER_START_R * 0.8), massOf(m.r) - loss));
-    if (Math.random() < 0.5) {
+    if (Math.random() < 0.4) {
       const back = Math.atan2(m.vy, m.vx) + Math.PI + rand(-0.4, 0.4);
-      particles.push({
-        x: m.x + Math.cos(back) * m.r, y: m.y + Math.sin(back) * m.r,
-        vx: Math.cos(back) * 120, vy: Math.sin(back) * 120,
-        life: 0.4, age: 0, size: rand(2, 4), color: m.color,
-      });
+      burst(m.x + Math.cos(back) * m.r, m.y + Math.sin(back) * m.r, m.color, 1, 120);
     }
   }
   if (d > 4) {
@@ -387,20 +528,16 @@ function updateMover(m, dt) {
         const before = massOf(p.r);
         p.r = Math.max(0, p.r - drain);
         grow(m, (before - massOf(p.r)) * 0.4);
-        if (Math.random() < 0.6) {
+        if (Math.random() < 0.5) {
           const a = rand(0, TAU);
-          particles.push({
-            x: p.x + Math.cos(a) * p.r, y: p.y + Math.sin(a) * p.r,
-            vx: (m.x - p.x) * 0.8, vy: (m.y - p.y) * 0.8,
-            life: 0.5, age: 0, size: rand(2, 6), color: p.color,
-          });
+          burst(p.x + Math.cos(a) * p.r, p.y + Math.sin(a) * p.r, hslToHex(p.hue, 55, 55), 1, 200);
         }
         if (p.r < 14) {
           p.dead = true;
           grow(m, massOf(p.r) * 0.4);
           addStuck(m, '🪐', clamp(m.r * 0.2, 8, 40));
           m.eaten++;
-          burst(p.x, p.y, p.color, 26, 260);
+          burst(p.x, p.y, hslToHex(p.hue, 55, 55), 20, 260);
           if (m === player) sndEatBig();
         }
       }
@@ -416,10 +553,9 @@ function updateMover(m, dt) {
       // 着地（表面より内側には入れない）
       const surface = p.r + m.r * 0.35;
       if (pd < surface) {
-        const nx = px / pd, ny = py / pd; // 惑星方向
+        const nx = px / pd, ny = py / pd;
         m.x = p.x - nx * surface;
         m.y = p.y - ny * surface;
-        // 内向き速度成分を除去（着地）+ 表面摩擦
         const vn = m.vx * nx + m.vy * ny;
         if (vn > 0) { m.vx -= nx * vn; m.vy -= ny * vn; }
         m.vx *= Math.pow(0.5, dt);
@@ -432,15 +568,11 @@ function updateMover(m, dt) {
   m.x += m.vx * dt;
   m.y += m.vy * dt;
 
-  // 世界の端
   const margin = m.r;
   if (m.x < margin) { m.x = margin; m.vx = Math.abs(m.vx) * 0.5; }
   if (m.x > WORLD.w - margin) { m.x = WORLD.w - margin; m.vx = -Math.abs(m.vx) * 0.5; }
   if (m.y < margin) { m.y = margin; m.vy = Math.abs(m.vy) * 0.5; }
   if (m.y > WORLD.h - margin) { m.y = WORLD.h - margin; m.vy = -Math.abs(m.vy) * 0.5; }
-
-  // 回転（移動量に応じて転がる）
-  m.spin += (hypot(m.vx, m.vy) / Math.max(m.r, 8)) * dt * (m.vx >= 0 ? 1 : -1);
 
   // --- 小物の吸収（近くのものは磁石のように吸い寄せる） ---
   const reach = m.r + 6;
@@ -456,7 +588,7 @@ function updateMover(m, dt) {
       grow(m, massOf(deb.r) * 0.9);
       addStuck(m, deb.emoji, deb.r);
       m.eaten++;
-      burst(deb.x, deb.y, '#ffe9a8', 4, 120);
+      burst(deb.x, deb.y, 0xffe9a8, 3, 120);
       if (m === player) sndPop(deb.r);
     } else if (dd < pullRange * pullRange) {
       const dl = Math.sqrt(dd);
@@ -526,7 +658,7 @@ function updateBotAI(m, now) {
 
   // 4) 近くの小物を拾う
   let best = null, bestScore = 0;
-  for (let i = 0; i < debris.length; i += 2) { // 半分だけ見て軽量化
+  for (let i = 0; i < debris.length; i += 2) {
     const deb = debris[i];
     if (deb.dead || m.r <= deb.r * 1.1) continue;
     const d = hypot(deb.x - m.x, deb.y - m.y);
@@ -564,17 +696,15 @@ function resolveEating() {
       if (small.protect > 0) continue;
       const d = hypot(a.x - b.x, a.y - b.y);
       if (d < big.r - small.r * 0.25) {
-        // 吸収！
         small.dead = true;
         grow(big, massOf(small.r) * 0.82);
         big.eaten++;
-        // 犠牲者のくっつき物を一部引き継ぐ（塊魂らしさ）
         for (const s of small.stuck.slice(-6)) addStuck(big, s.emoji, s.size / 1.7);
         addStuck(big, '💫', clamp(small.r * 0.3, 6, 30));
-        burst(small.x, small.y, small.color, 24, 300);
+        burst(small.x, small.y, small.color, 20, 300);
         if (big === player) sndEatBig();
         if (small === player) onPlayerDeath(big);
-        if (small.bot) setTimeout(() => { if (gameState !== 'menu') spawnBot(); }, rand(2000, 5000));
+        if (small.bot) setTimeout(() => spawnBot(), rand(2000, 5000));
       }
     }
   }
@@ -587,12 +717,10 @@ function maintainWorld(dt) {
   if (maintainTimer > 0) return;
   maintainTimer = 1.0;
 
-  // 死んだものを掃除
   debris = debris.filter(d => !d.dead);
   movers = movers.filter(m => !m.dead);
   planets = planets.filter(p => !p.dead);
 
-  // 小物の補充
   const missing = FREE_DEBRIS_TARGET + PLANET_COUNT * 15 - debris.length;
   for (let i = 0; i < Math.min(missing, 12); i++) {
     if (planets.length && Math.random() < 0.55) {
@@ -603,7 +731,6 @@ function maintainWorld(dt) {
     }
   }
 
-  // 惑星の補充：常に「今の最大プレイヤーより大きい星」が存在するように
   if (planets.length < PLANET_COUNT - 2) {
     let biggest = 0;
     for (const m of movers) biggest = Math.max(biggest, m.r);
@@ -612,7 +739,6 @@ function maintainWorld(dt) {
     spawnPlanet(r, spot.x, spot.y);
   }
 
-  // Bot の補充
   const botCount = movers.filter(m => m.bot).length;
   if (botCount < BOT_COUNT) spawnBot();
 }
@@ -638,6 +764,210 @@ function formatTime(t) {
   return m > 0 ? `${m}分${s}秒` : `${s}秒`;
 }
 
+// ---------- 3D オブジェクトの生成・同期 ----------
+const disposables = []; // {ent, obj} スイープ用
+
+function detachSprite(spr) {
+  if (spr.parent) spr.parent.remove(spr);
+}
+
+function obj3dForPlanet(p) {
+  const group = new THREE.Group();
+  const tex = planetTexture(p.hue);
+  const mat = new THREE.MeshStandardMaterial({ map: tex, roughness: 0.85, metalness: 0.05 });
+  const mesh = new THREE.Mesh(sphereGeo, mat);
+  group.add(mesh);
+  const cleanup = [tex, mat];
+  if (p.ring) {
+    const ringGeo = new THREE.RingGeometry(1.35, 1.95, 56);
+    const ringMat = new THREE.MeshBasicMaterial({
+      color: hslToHex(p.ringHue, 70, 70),
+      transparent: true, opacity: 0.3, side: THREE.DoubleSide, depthWrite: false,
+    });
+    const ring = new THREE.Mesh(ringGeo, ringMat);
+    ring.rotation.x = -Math.PI / 2 + 0.22;
+    group.add(ring);
+    cleanup.push(ringGeo, ringMat);
+  }
+  group.userData.mesh = mesh;
+  group.userData.spinSpeed = rand(0.02, 0.1);
+  group.userData.cleanup = cleanup;
+  scene.add(group);
+  disposables.push({ ent: p, obj: group });
+  return group;
+}
+
+function obj3dForDebris(deb) {
+  const spr = new THREE.Sprite(emojiMaterial(deb.emoji));
+  const s = deb.r * 2.6;
+  spr.scale.set(s, s, 1);
+  scene.add(spr);
+  disposables.push({ ent: deb, obj: spr });
+  return spr;
+}
+
+function obj3dForMover(m) {
+  const group = new THREE.Group();
+  const mat = new THREE.MeshStandardMaterial({ color: m.color, roughness: 0.6, metalness: 0.1 });
+  const ball = new THREE.Mesh(sphereGeo, mat);
+  group.add(ball);
+  const stuckRoot = new THREE.Group();
+  group.add(stuckRoot);
+  const label = nameSprite(m.name);
+  group.add(label);
+  const glow = new THREE.Sprite(glowMaterial(0xffcf6e).clone());
+  glow.visible = false;
+  group.add(glow);
+  group.userData = {
+    ball, stuckRoot, label, glow, mat, disk: null,
+    cleanup: [mat, label.material.map, label.material, glow.material],
+  };
+  scene.add(group);
+  disposables.push({ ent: m, obj: group });
+  return group;
+}
+
+const Q_TMP = new THREE.Quaternion();
+const AXIS_TMP = new THREE.Vector3();
+
+function applyStage(m, obj) {
+  const st = stageOf(m.r);
+  if (m.stage === st.name) return;
+  m.stage = st.name;
+  const u = obj.userData;
+  if (st.name === '恒星') {
+    u.mat.color.set(0xffcf6e);
+    u.mat.emissive.set(0xff9330);
+    u.mat.emissiveIntensity = 0.9;
+    u.glow.visible = true;
+  } else if (st.name === 'ブラックホール') {
+    u.mat.color.set(0x05050a);
+    u.mat.emissive.set(0x000000);
+    u.mat.roughness = 0.2;
+    u.glow.visible = true;
+    if (!u.disk) {
+      const g = new THREE.RingGeometry(1.15, 2.1, 56);
+      const dm = new THREE.MeshBasicMaterial({
+        color: 0xffaa50, transparent: true, opacity: 0.75,
+        side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false,
+      });
+      u.disk = new THREE.Mesh(g, dm);
+      u.disk.rotation.x = -Math.PI / 2 + 0.35;
+      obj.add(u.disk);
+    }
+    // ブラックホール化したら表面の物は飲み込まれる
+    for (const s of m.stuck) if (s._spr) detachSprite(s._spr);
+    m.stuck.length = 0;
+  } else {
+    u.mat.color.set(m.color);
+    u.mat.emissive.set(0x000000);
+    u.glow.visible = false;
+  }
+}
+
+function syncScene(dt) {
+  // 死んだエンティティの 3D オブジェクトを掃除（固有リソースは解放）
+  for (let i = disposables.length - 1; i >= 0; i--) {
+    const d = disposables[i];
+    if (d.ent.dead) {
+      scene.remove(d.obj);
+      const cl = d.obj.userData && d.obj.userData.cleanup;
+      if (cl) for (const res of cl) res.dispose();
+      const disk = d.obj.userData && d.obj.userData.disk;
+      if (disk) { disk.material.dispose(); disk.geometry.dispose(); }
+      disposables.splice(i, 1);
+    }
+  }
+
+  for (const p of planets) {
+    if (p.dead) continue;
+    if (!p._obj) p._obj = obj3dForPlanet(p);
+    p._obj.position.set(p.x, 0, p.y);
+    p._obj.scale.setScalar(Math.max(p.r, 0.01));
+    p._obj.userData.mesh.rotation.y += p._obj.userData.spinSpeed * dt;
+  }
+
+  for (const deb of debris) {
+    if (deb.dead) continue;
+    if (!deb._obj) deb._obj = obj3dForDebris(deb);
+    deb._obj.position.set(deb.x, deb.r * 0.4, deb.y);
+  }
+
+  for (const m of movers) {
+    if (m.dead) continue;
+    if (!m._obj) m._obj = obj3dForMover(m);
+    const obj = m._obj;
+    const u = obj.userData;
+    obj.position.set(m.x, 0, m.y);
+    u.ball.scale.setScalar(m.r);
+    applyStage(m, obj);
+
+    // 転がり：速度に垂直な軸で回転
+    const speed = hypot(m.vx, m.vy);
+    if (speed > 1) {
+      AXIS_TMP.set(m.vy, 0, -m.vx).normalize();
+      Q_TMP.setFromAxisAngle(AXIS_TMP, (speed * dt) / Math.max(m.r, 8));
+      u.ball.quaternion.premultiply(Q_TMP);
+    }
+    u.stuckRoot.quaternion.copy(u.ball.quaternion);
+
+    // くっついた小物（塊魂スタイル）
+    for (const s of m.stuck) {
+      if (!s._spr) {
+        s._spr = new THREE.Sprite(emojiMaterial(s.emoji));
+        u.stuckRoot.add(s._spr);
+      }
+      const rr = m.r * 1.05;
+      s._spr.position.set(s.dir.x * rr, s.dir.y * rr, s.dir.z * rr);
+      const sz = Math.min(s.size, m.r * 0.8);
+      s._spr.scale.set(sz, sz, 1);
+    }
+
+    // 名前ラベル
+    const lh = clamp(m.r * 0.45, 14, 90);
+    u.label.position.set(0, m.r + lh, 0);
+    u.label.scale.set(lh * u.label.userData.aspect, lh, 1);
+
+    // 恒星・ブラックホールのグロー
+    if (u.glow.visible) {
+      const gs = m.r * (m.stage === 'ブラックホール' ? 3.2 : 4.5);
+      u.glow.scale.set(gs, gs, 1);
+    }
+    if (u.disk) u.disk.rotation.z += dt * 1.5;
+
+    // 無敵時間の点滅
+    obj.visible = !(m.protect > 0 && Math.sin(simNow * 12) > 0.3);
+  }
+
+  // パーティクル
+  for (const p of particles) {
+    p.age += dt;
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.h += p.vh * dt;
+    p.vx *= Math.pow(0.1, dt);
+    p.vy *= Math.pow(0.1, dt);
+    if (!p._spr) {
+      // opacity を個別に変えるためマテリアルは clone する（テクスチャは共有）
+      p._spr = new THREE.Sprite(glowMaterial(p.color).clone());
+      scene.add(p._spr);
+    }
+    p._spr.position.set(p.x, p.h, p.y);
+    p._spr.scale.set(p.size, p.size, 1);
+    p._spr.material.opacity = Math.max(0, 1 - p.age / p.life);
+  }
+  particles = particles.filter(p => {
+    if (p.age >= p.life) {
+      if (p._spr) {
+        scene.remove(p._spr);
+        p._spr.material.dispose();
+      }
+      return false;
+    }
+    return true;
+  });
+}
+
 // ---------- メインループ ----------
 let lastT = performance.now();
 let simNow = 0;
@@ -648,16 +978,18 @@ function frame(t) {
   lastT = t;
   simNow += dt;
   update(dt);
-  render();
+  syncScene(dt);
+  renderer.render(scene, cam3);
+  drawMinimap();
 }
 
 function update(dt) {
   if (gameState === 'playing' && player) {
     playTime += dt;
     const w = screenToWorld(pointer.x, pointer.y);
-    player.targetX = w.x;
-    player.targetY = w.y;
-    player.boost = pointer.down || keyBoost || btnBoost;
+    player.targetX = clamp(w.x, 0, WORLD.w);
+    player.targetY = clamp(w.y, 0, WORLD.h);
+    player.boost = (!isTouch && pointer.down) || keyBoost || btnBoost;
   }
 
   for (const m of movers) {
@@ -667,28 +999,19 @@ function update(dt) {
   resolveEating();
   maintainWorld(dt);
 
-  // パーティクル
-  for (const p of particles) {
-    p.age += dt;
-    p.x += p.vx * dt;
-    p.y += p.vy * dt;
-    p.vx *= Math.pow(0.1, dt);
-    p.vy *= Math.pow(0.1, dt);
-  }
-  particles = particles.filter(p => p.age < p.life);
-
-  // カメラ
+  // カメラ：プレイヤー（いなければ最大の Bot）を後上方から追う
   let focus = player;
   if (!focus) {
-    // 観戦モード：一番大きい Bot を追う
-    for (const m of movers) if (!focus || m.r > focus.r) focus = m;
+    for (const m of movers) if (!m.dead && (!focus || m.r > focus.r)) focus = m;
   }
   if (focus) {
-    const targetScale = clamp(60 / (focus.r + 40), 0.12, 1.15);
-    camera.scale = lerp(camera.scale, targetScale, Math.min(1, dt * 2));
-    camera.x = lerp(camera.x, focus.x, Math.min(1, dt * 4));
-    camera.y = lerp(camera.y, focus.y, Math.min(1, dt * 4));
+    const targetDist = clamp(focus.r * 5.5 + 150, 200, 5200);
+    camFollow.dist = lerp(camFollow.dist, targetDist, Math.min(1, dt * 2));
+    camFollow.x = lerp(camFollow.x, focus.x, Math.min(1, dt * 4));
+    camFollow.y = lerp(camFollow.y, focus.y, Math.min(1, dt * 4));
   }
+  cam3.position.set(camFollow.x, camFollow.dist * 0.9, camFollow.y + camFollow.dist * 0.72);
+  cam3.lookAt(camFollow.x, 0, camFollow.y);
 
   updateHud(dt);
 }
@@ -701,10 +1024,10 @@ function updateHud(dt) {
   hudTimer = 0.25;
 
   const st = stageOf(player.r);
-  document.getElementById('stageLabel').textContent = `${st.name}`;
+  document.getElementById('stageLabel').textContent = st.name;
   document.getElementById('sizeLabel').textContent = `サイズ ${Math.round(player.r)} ／ 吸収 ${player.eaten}`;
 
-  const ranked = movers.slice().sort((a, b) => b.r - a.r).slice(0, 8);
+  const ranked = movers.filter(m => !m.dead).sort((a, b) => b.r - a.r).slice(0, 8);
   const list = document.getElementById('lbList');
   list.innerHTML = '';
   for (const m of ranked) {
@@ -720,317 +1043,73 @@ function updateHud(dt) {
   }
 }
 
-let announceText = '', announceUntil = 0;
+let announceTimer = null;
 function announce(text) {
-  announceText = text;
-  announceUntil = simNow + 4;
+  const el = document.getElementById('announce');
+  el.textContent = text;
+  el.classList.remove('hidden');
+  if (announceTimer) clearTimeout(announceTimer);
+  announceTimer = setTimeout(() => el.classList.add('hidden'), 4000);
 }
 
-// ---------- 描画 ----------
-// 星空タイル（事前生成）
-const starTile = document.createElement('canvas');
-starTile.width = starTile.height = 1024;
-(function makeStars() {
-  const c = starTile.getContext('2d');
-  c.fillStyle = '#05060f';
-  c.fillRect(0, 0, 1024, 1024);
-  for (let i = 0; i < 4; i++) {
-    const gx = rand(0, 1024), gy = rand(0, 1024);
-    const hue = rand(200, 300);
-    const g = c.createRadialGradient(gx, gy, 0, gx, gy, rand(200, 420));
-    g.addColorStop(0, `hsla(${hue}, 70%, 45%, 0.10)`);
-    g.addColorStop(1, `hsla(${hue}, 70%, 45%, 0)`);
-    c.fillStyle = g;
-    c.fillRect(0, 0, 1024, 1024);
-  }
-  for (let i = 0; i < 420; i++) {
-    c.fillStyle = `rgba(255,255,255,${rand(0.35, 1)})`;
-    const s = Math.random() < 0.88 ? rand(0.6, 1.6) : rand(1.8, 3);
-    c.fillRect(rand(0, 1024), rand(0, 1024), s, s);
-  }
-})();
+// ---------- ミニマップ（2D オーバーレイ） ----------
+const minimapCanvas = document.getElementById('minimap');
+const mmW = 180, mmH = Math.round(mmW * WORLD.h / WORLD.w);
+minimapCanvas.width = mmW * 2;
+minimapCanvas.height = mmH * 2;
+minimapCanvas.style.width = mmW + 'px';
+minimapCanvas.style.height = mmH + 'px';
+const mmCtx = minimapCanvas.getContext('2d');
 
-function drawStarfield() {
-  const parallax = [0.15, 0.4];
-  for (const p of parallax) {
-    const size = 1024;
-    const ox = -((camera.x * p * camera.scale) % size);
-    const oy = -((camera.y * p * camera.scale) % size);
-    ctx.globalAlpha = p === parallax[0] ? 0.9 : 0.65;
-    for (let x = ox - size; x < viewW + size; x += size) {
-      for (let y = oy - size; y < viewH + size; y += size) {
-        ctx.drawImage(starTile, x, y, size, size);
-      }
-    }
-  }
-  ctx.globalAlpha = 1;
-}
-
-function drawPlanet(p) {
-  const g = ctx.createRadialGradient(p.x - p.r * 0.35, p.y - p.r * 0.35, p.r * 0.1, p.x, p.y, p.r);
-  g.addColorStop(0, `hsl(${p.hue}, 60%, 68%)`);
-  g.addColorStop(0.7, p.color);
-  g.addColorStop(1, p.dark);
-  ctx.fillStyle = g;
-  ctx.beginPath();
-  ctx.arc(p.x, p.y, p.r, 0, TAU);
-  ctx.fill();
-
-  // クレーター
-  ctx.fillStyle = 'rgba(0,0,0,0.18)';
-  for (const cr of p.craters) {
-    ctx.beginPath();
-    ctx.arc(p.x + cr.x * p.r, p.y + cr.y * p.r, cr.s * p.r, 0, TAU);
-    ctx.fill();
-  }
-
-  // 環
-  if (p.ring) {
-    ctx.save();
-    ctx.translate(p.x, p.y);
-    ctx.rotate(-0.35);
-    ctx.strokeStyle = `hsla(${p.ringHue}, 70%, 75%, 0.5)`;
-    ctx.lineWidth = p.r * 0.1;
-    ctx.beginPath();
-    ctx.ellipse(0, 0, p.r * 1.55, p.r * 0.42, 0, 0, TAU);
-    ctx.stroke();
-    ctx.restore();
-  }
-
-  // 大気っぽい輪郭
-  ctx.strokeStyle = `hsla(${p.hue}, 80%, 80%, 0.25)`;
-  ctx.lineWidth = Math.max(2, p.r * 0.02);
-  ctx.beginPath();
-  ctx.arc(p.x, p.y, p.r, 0, TAU);
-  ctx.stroke();
-}
-
-function drawMover(m) {
-  const st = stageOf(m.r);
-  const isStar = st.name === '恒星';
-  const isBH = st.name === 'ブラックホール';
-
-  ctx.save();
-  if (m.protect > 0 && Math.sin(simNow * 12) > 0) ctx.globalAlpha = 0.45;
-
-  if (isBH) {
-    // ブラックホール：降着円盤 + 漆黒
-    ctx.save();
-    ctx.translate(m.x, m.y);
-    ctx.rotate(m.spin * 0.5);
-    const rg = ctx.createRadialGradient(0, 0, m.r * 0.9, 0, 0, m.r * 1.7);
-    rg.addColorStop(0, 'rgba(255,170,60,0.9)');
-    rg.addColorStop(0.5, 'rgba(255,90,140,0.4)');
-    rg.addColorStop(1, 'transparent');
-    ctx.fillStyle = rg;
-    ctx.beginPath();
-    ctx.ellipse(0, 0, m.r * 1.7, m.r * 0.6, 0, 0, TAU);
-    ctx.fill();
-    ctx.restore();
-    ctx.fillStyle = '#000';
-    ctx.beginPath();
-    ctx.arc(m.x, m.y, m.r, 0, TAU);
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(255,200,120,0.9)';
-    ctx.lineWidth = Math.max(2, m.r * 0.03);
-    ctx.beginPath();
-    ctx.arc(m.x, m.y, m.r, 0, TAU);
-    ctx.stroke();
-  } else {
-    if (isStar) {
-      ctx.shadowColor = '#ffcf6e';
-      ctx.shadowBlur = m.r * 0.8 * camera.scale;
-    }
-    const g = ctx.createRadialGradient(m.x - m.r * 0.3, m.y - m.r * 0.3, m.r * 0.1, m.x, m.y, m.r);
-    if (isStar) {
-      g.addColorStop(0, '#fff7d6');
-      g.addColorStop(0.6, '#ffcf6e');
-      g.addColorStop(1, '#ff8f3c');
-    } else {
-      g.addColorStop(0, lightenColor(m.color));
-      g.addColorStop(1, m.color);
-    }
-    ctx.fillStyle = g;
-    ctx.beginPath();
-    ctx.arc(m.x, m.y, m.r, 0, TAU);
-    ctx.fill();
-    ctx.shadowBlur = 0;
-    ctx.strokeStyle = 'rgba(255,255,255,0.35)';
-    ctx.lineWidth = Math.max(1.5, m.r * 0.03);
-    ctx.beginPath();
-    ctx.arc(m.x, m.y, m.r, 0, TAU);
-    ctx.stroke();
-  }
-
-  // くっついた小物（塊魂スタイル：表面から少しはみ出す）
-  if (!isBH && m.stuck.length) {
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    for (const s of m.stuck) {
-      const a = s.ang + m.spin;
-      const d = s.fr * m.r;
-      const size = Math.min(s.size, m.r * 0.8);
-      if (size * camera.scale < 3) continue; // 小さすぎるものは描かない
-      ctx.font = `${size}px sans-serif`;
-      ctx.fillText(s.emoji, m.x + Math.cos(a) * d, m.y + Math.sin(a) * d);
-    }
-  }
-  ctx.restore();
-
-  // 名前
-  const namePx = clamp(m.r * 0.35, 11 / camera.scale, 26 / camera.scale);
-  ctx.font = `bold ${namePx}px sans-serif`;
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'bottom';
-  ctx.fillStyle = 'rgba(255,255,255,0.9)';
-  ctx.strokeStyle = 'rgba(0,0,0,0.6)';
-  ctx.lineWidth = namePx * 0.15;
-  ctx.strokeText(m.name, m.x, m.y - m.r - 6 / camera.scale);
-  ctx.fillText(m.name, m.x, m.y - m.r - 6 / camera.scale);
-}
-
-function lightenColor(hex) {
-  // #rrggbb を明るく
-  const n = parseInt(hex.slice(1), 16);
-  const r = Math.min(255, ((n >> 16) & 255) + 70);
-  const g = Math.min(255, ((n >> 8) & 255) + 70);
-  const b = Math.min(255, (n & 255) + 70);
-  return `rgb(${r},${g},${b})`;
-}
-
-function render() {
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, viewW, viewH);
-  drawStarfield();
-
-  ctx.save();
-  ctx.translate(viewW / 2, viewH / 2);
-  ctx.scale(camera.scale, camera.scale);
-  ctx.translate(-camera.x, -camera.y);
-
-  // 世界の境界
-  ctx.strokeStyle = 'rgba(120,150,255,0.25)';
-  ctx.lineWidth = 6 / camera.scale;
-  ctx.strokeRect(0, 0, WORLD.w, WORLD.h);
-
-  // 可視範囲
-  const vx0 = camera.x - viewW / 2 / camera.scale - 100;
-  const vx1 = camera.x + viewW / 2 / camera.scale + 100;
-  const vy0 = camera.y - viewH / 2 / camera.scale - 100;
-  const vy1 = camera.y + viewH / 2 / camera.scale + 100;
-  const visible = (x, y, r) => x + r > vx0 && x - r < vx1 && y + r > vy0 && y - r < vy1;
-
-  for (const p of planets) {
-    if (!p.dead && visible(p.x, p.y, p.r * 1.7)) drawPlanet(p);
-  }
-
-  // 小物
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  for (const deb of debris) {
-    if (deb.dead || !visible(deb.x, deb.y, deb.r * 2)) continue;
-    if (deb.r * 2 * camera.scale < 2.5) {
-      ctx.fillStyle = 'rgba(255,240,190,0.8)';
-      ctx.fillRect(deb.x - 1.5 / camera.scale, deb.y - 1.5 / camera.scale, 3 / camera.scale, 3 / camera.scale);
-    } else {
-      ctx.font = `${deb.r * 2}px sans-serif`;
-      ctx.fillText(deb.emoji, deb.x, deb.y);
-    }
-  }
-
-  // 小さい順に描画（大きいのが上に来る）
-  const sorted = movers.filter(m => !m.dead).sort((a, b) => a.r - b.r);
-  for (const m of sorted) {
-    if (visible(m.x, m.y, m.r * 2)) drawMover(m);
-  }
-
-  // パーティクル
-  for (const p of particles) {
-    ctx.globalAlpha = 1 - p.age / p.life;
-    ctx.fillStyle = p.color;
-    ctx.beginPath();
-    ctx.arc(p.x, p.y, p.size / Math.sqrt(camera.scale), 0, TAU);
-    ctx.fill();
-  }
-  ctx.globalAlpha = 1;
-
-  ctx.restore();
-
-  drawMinimap();
-
-  // アナウンス
-  if (simNow < announceUntil) {
-    ctx.font = 'bold 22px sans-serif';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'top';
-    ctx.fillStyle = 'rgba(255,217,119,0.95)';
-    ctx.strokeStyle = 'rgba(0,0,0,0.6)';
-    ctx.lineWidth = 4;
-    ctx.strokeText(announceText, viewW / 2, 70);
-    ctx.fillText(announceText, viewW / 2, 70);
-  }
-}
-
+let mmTimer = 0;
 function drawMinimap() {
-  const mw = 180, mh = mw * WORLD.h / WORLD.w;
-  const mx = 14, my = viewH - mh - 14;
-  ctx.fillStyle = 'rgba(8,12,30,0.7)';
-  ctx.strokeStyle = 'rgba(120,150,255,0.35)';
-  ctx.lineWidth = 1;
-  roundRect(mx, my, mw, mh, 6);
-  ctx.fill();
-  ctx.stroke();
-
-  const sx = mw / WORLD.w, sy = mh / WORLD.h;
+  if (performance.now() < mmTimer) return;
+  mmTimer = performance.now() + 120;
+  const g = mmCtx;
+  g.setTransform(2, 0, 0, 2, 0, 0);
+  g.clearRect(0, 0, mmW, mmH);
+  g.fillStyle = 'rgba(8,12,30,0.72)';
+  g.fillRect(0, 0, mmW, mmH);
+  g.strokeStyle = 'rgba(120,150,255,0.35)';
+  g.strokeRect(0.5, 0.5, mmW - 1, mmH - 1);
+  const sx = mmW / WORLD.w, sy = mmH / WORLD.h;
   for (const p of planets) {
     if (p.dead) continue;
-    ctx.fillStyle = p.color;
-    ctx.globalAlpha = 0.8;
-    ctx.beginPath();
-    ctx.arc(mx + p.x * sx, my + p.y * sy, Math.max(2, p.r * sx), 0, TAU);
-    ctx.fill();
+    g.fillStyle = `hsla(${p.hue}, 55%, 55%, 0.85)`;
+    g.beginPath();
+    g.arc(p.x * sx, p.y * sy, Math.max(2, p.r * sx), 0, TAU);
+    g.fill();
   }
-  ctx.globalAlpha = 1;
   for (const m of movers) {
     if (m.dead) continue;
-    ctx.fillStyle = m === player ? '#ffffff' : m.color;
-    ctx.beginPath();
-    ctx.arc(mx + m.x * sx, my + m.y * sy, m === player ? 3.5 : Math.max(1.5, m.r * sx), 0, TAU);
-    ctx.fill();
+    g.fillStyle = m === player ? '#ffffff' : '#' + m.color.toString(16).padStart(6, '0');
+    g.beginPath();
+    g.arc(m.x * sx, m.y * sy, m === player ? 3 : Math.max(1.5, m.r * sx), 0, TAU);
+    g.fill();
   }
   if (player) {
-    ctx.strokeStyle = '#ffffff';
-    ctx.beginPath();
-    ctx.arc(mx + player.x * sx, my + player.y * sy, 6, 0, TAU);
-    ctx.stroke();
+    g.strokeStyle = '#ffffff';
+    g.beginPath();
+    g.arc(player.x * sx, player.y * sy, 5.5, 0, TAU);
+    g.stroke();
   }
-}
-
-function roundRect(x, y, w, h, r) {
-  ctx.beginPath();
-  ctx.moveTo(x + r, y);
-  ctx.arcTo(x + w, y, x + w, y + h, r);
-  ctx.arcTo(x + w, y + h, x, y + h, r);
-  ctx.arcTo(x, y + h, x, y, r);
-  ctx.arcTo(x, y, x + w, y, r);
-  ctx.closePath();
 }
 
 // ---------- ゲーム開始 ----------
 function startGame() {
   initAudio();
   const nameInput = document.getElementById('nameInput');
-  let name = nameInput.value.trim() || '名無しの星';
+  const name = nameInput.value.trim() || '名無しの星';
   try { localStorage.setItem('planetio_name', name); } catch (e) { /* private mode */ }
 
   const pos = spawnPointNearSmallPlanet(PLAYER_START_R);
-  player = createMover({ x: pos.x, y: pos.y, r: PLAYER_START_R, name, color: '#6ec6ff' });
+  player = createMover({ x: pos.x, y: pos.y, r: PLAYER_START_R, name, color: 0x6ec6ff });
   player.protect = 4;
   playTime = 0;
   apexAnnounced = false;
-  camera.x = player.x;
-  camera.y = player.y;
-  camera.scale = 1.0;
+  camFollow.x = player.x;
+  camFollow.y = player.y;
+  camFollow.dist = 400;
 
   gameState = 'playing';
   document.getElementById('menu').classList.add('hidden');

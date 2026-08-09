@@ -8,6 +8,8 @@
 </head>
 <body>
 <canvas id="game"></canvas>
+<canvas id="minimap"></canvas>
+<div id="announce" class="hidden"></div>
 
 <!-- HUD -->
 <div id="hud" class="hidden">
@@ -34,7 +36,8 @@
     <input id="nameInput" type="text" maxlength="12" placeholder="あなたの星の名前">
     <button id="playBtn">🌍 プレイ</button>
     <div class="howto">
-      <div>🖱️ マウスの方向に移動 ／ 🚀 クリック長押しでブースト</div>
+      <div>🖱️ マウス（スマホはタップ）の方向に移動</div>
+      <div>🚀 クリック長押し（スマホは🚀ボタン）でブースト</div>
       <div>✨ 自分より小さいものは何でも吸収できる</div>
       <div>🪐 大きな星の引力に捕まると着地。星の上の小物を集めよう</div>
       <div>⚠️ 自分より大きな星（Bot）には食べられる！</div>
@@ -51,6 +54,7 @@
   </div>
 </div>
 
+<script src="lib/three.min.js"></script>
 <script src="game.js"></script>
 </body>
 </html>

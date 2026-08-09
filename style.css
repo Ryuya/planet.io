@@ -13,6 +13,24 @@ html, body {
 
 #game { display: block; width: 100vw; height: 100vh; }
 
+#minimap {
+  position: fixed; left: 14px; bottom: 14px;
+  border-radius: 8px;
+  z-index: 10;
+  pointer-events: none;
+}
+
+#announce {
+  position: fixed; top: 84px; left: 50%;
+  transform: translateX(-50%);
+  font-size: 20px; font-weight: bold;
+  color: #ffd977;
+  text-shadow: 0 2px 8px rgba(0,0,0,0.8);
+  z-index: 12;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
 .hidden { display: none !important; }
 
 /* ===== オーバーレイ ===== */
