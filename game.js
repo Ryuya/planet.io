@@ -24,7 +24,7 @@ const Q_TMP = new THREE.Quaternion();
 const WORLD = { w: 14000, h: 10000, ySpan: 1800 };
 const PLANET_COUNT = 10;
 const BOT_COUNT = 12;
-const FREE_DEBRIS_TARGET = 260;
+const FREE_DEBRIS_TARGET = 380;
 const GRAV_K = 150;            // 惑星表面での引力加速度
 const EAT_RATIO = 1.12;
 const PLAYER_START_R = 12;
@@ -252,11 +252,24 @@ canvas.addEventListener('pointerdown', e => {
   initAudio();
 });
 window.addEventListener('pointerup', () => { pointer.down = false; });
+const keys = { w: false, a: false, s: false, d: false };
+const KEYMAP = {
+  KeyW: 'w', ArrowUp: 'w',
+  KeyA: 'a', ArrowLeft: 'a',
+  KeyS: 's', ArrowDown: 's',
+  KeyD: 'd', ArrowRight: 'd',
+};
 window.addEventListener('keydown', e => {
   if (e.code === 'Space') { keyBoost = true; e.preventDefault(); }
   if (e.code === 'KeyM') muted = !muted;
+  const k = KEYMAP[e.code];
+  if (k) { keys[k] = true; e.preventDefault(); }
 });
-window.addEventListener('keyup', e => { if (e.code === 'Space') keyBoost = false; });
+window.addEventListener('keyup', e => {
+  if (e.code === 'Space') keyBoost = false;
+  const k = KEYMAP[e.code];
+  if (k) keys[k] = false;
+});
 
 const boostBtn = document.getElementById('boostBtn');
 let btnBoost = false;
@@ -306,7 +319,7 @@ function spawnPlanet(r, x, z) {
     dead: false,
   };
   planets.push(p);
-  const count = Math.round(r / 6) + 14;
+  const count = Math.round(r / 4) + 20;
   for (let i = 0; i < count; i++) {
     const tier = r > 350 && Math.random() < 0.25 ? 2 : (Math.random() < 0.35 ? 1 : 0);
     spawnDebrisOnPlanet(p, tier);
@@ -376,6 +389,7 @@ function createMover(opts) {
     boost: false,
     protect: 3,
     jumpCooldown: 0,
+    flyTime: 0,
     dead: false,
     maxR: opts.r,
     eaten: 0,
@@ -484,6 +498,7 @@ function toFly(m, vel) {
   m.state = 'fly';
   m.planet = null;
   m.vel.copy(vel);
+  m.flyTime = 0;
 }
 
 function landOn(m, p) {
@@ -600,14 +615,20 @@ function updateMover(m, dt) {
     }
   } else {
     // --- 飛行：万有引力 ---
+    // 滞空が長いほど引力が強まる（浮きっぱなし防止）
+    m.flyTime += dt;
+    const gravMul = 1 + Math.min(m.flyTime * 0.7, 3.5);
+    let nearestP = null, nearestD = Infinity, influenced = false;
     for (const p of planets) {
       if (p.dead) continue;
       TMP_A.copy(p.center).sub(m.pos);
       const d = Math.max(TMP_A.length(), 1);
       if (p.r > m.r * 1.02) {
+        if (d < nearestD) { nearestD = d; nearestP = p; }
         // ゲーム的な万有引力：減衰を緩めて（1/d^1.5）遠くからでも捕まるように
         if (d < p.r * 12) {
-          const acc = Math.min(GRAV_K * (p.r * p.r) / Math.pow(d, 1.5), 450);
+          influenced = true;
+          const acc = Math.min(GRAV_K * (p.r * p.r) / Math.pow(d, 1.5) * gravMul, 900);
           m.vel.addScaledVector(TMP_A.multiplyScalar(1 / d), acc * dt);
         }
         // 着地
@@ -622,11 +643,21 @@ function updateMover(m, dt) {
     }
 
     if (m.state === 'fly') {
-      // 空中制御：目標方向へ少し曲げられる
-      if (m.hasTarget) {
+      // 着地できる星がある場合、空中制御は数秒で「燃料切れ」して必ず落ちる。
+      // 着地できる星がない（自分が最大級）場合は自由に飛び回れる。
+      const canLand = !!nearestP;
+      const ctrl = canLand ? Math.max(0, 1 - Math.max(0, m.flyTime - 4) / 2) : 1;
+      if (m.hasTarget && ctrl > 0) {
         TMP_A.copy(m.aiTarget).sub(m.pos);
         const l = TMP_A.length();
-        if (l > 1) m.vel.addScaledVector(TMP_A.multiplyScalar(1 / l), maxV * 1.6 * dt);
+        if (l > 1) m.vel.addScaledVector(TMP_A.multiplyScalar(1 / l), maxV * 1.3 * ctrl * dt);
+      }
+      // 燃料切れ後は減速して引力に捕まる（軌道に乗って回り続けない）
+      if (canLand && m.flyTime > 5) m.vel.multiplyScalar(Math.pow(0.6, dt));
+      // どの星の影響圏にも入っていない → 最寄りの星へ弱く引かれる
+      if (canLand && !influenced) {
+        TMP_A.copy(nearestP.center).sub(m.pos).normalize();
+        m.vel.addScaledVector(TMP_A, 80 * gravMul * dt);
       }
       const vmax = maxV * 3.2 + 200;
       if (m.vel.length() > vmax) m.vel.setLength(vmax);
@@ -642,7 +673,7 @@ function updateMover(m, dt) {
 
   // --- 小物の吸収（磁石つき） ---
   const reach = m.r + 8;
-  const pullRange = m.r * 2.2 + 30;
+  const pullRange = m.r * 2.6 + 50;
   for (const deb of debris) {
     if (deb.dead) continue;
     if (m.r <= deb.r * 1.1) continue;
@@ -651,14 +682,14 @@ function updateMover(m, dt) {
     const dd = dp.distanceToSquared(m.pos);
     if (dd < reach * reach) {
       deb.dead = true;
-      grow(m, massOf(deb.r) * 0.9);
+      grow(m, massOf(deb.r) * 1.0);
       addStuck(m, deb.emoji, deb.r);
       m.eaten++;
       burst(dp, 0xffe9a8, 3, 120);
       if (m === player) sndPop(deb.r);
     } else if (dd < pullRange * pullRange) {
       const dl = Math.sqrt(dd);
-      const pull = 340 * (1 - dl / pullRange) * dt;
+      const pull = 420 * (1 - dl / pullRange) * dt;
       TMP_A.copy(m.pos).sub(dp).multiplyScalar(pull / dl);
       dp.add(TMP_A);
       if (deb.planet) deb.dir.copy(dp).sub(deb.planet.center).normalize();
@@ -816,9 +847,9 @@ function maintainWorld(dt) {
   movers = movers.filter(m => !m.dead);
   planets = planets.filter(p => !p.dead);
 
-  const target = FREE_DEBRIS_TARGET + planets.length * 40;
+  const target = FREE_DEBRIS_TARGET + planets.length * 55;
   const missing = target - debris.length;
-  for (let i = 0; i < Math.min(missing, 12); i++) {
+  for (let i = 0; i < Math.min(missing, 30); i++) {
     if (planets.length && Math.random() < 0.7) {
       spawnDebrisOnPlanet(pick(planets), Math.random() < 0.3 ? 1 : 0);
     } else {
@@ -1139,35 +1170,60 @@ function update(dt) {
     playTime += dt;
     player.boost = (!isTouch && pointer.down) || keyBoost || btnBoost;
 
+    const kbTurn = (keys.d ? 1 : 0) - (keys.a ? 1 : 0);
+    const kbFwd = (keys.w ? 1 : 0) - (keys.s ? 1 : 0);
+    const kbActive = kbTurn !== 0 || kbFwd !== 0;
+
     const ray = pointerRay();
     if (player.state === 'walk' && player.planet) {
       const p = player.planet;
       const R = p.r + player.r * SINK;
       const t = raySphere(ray.origin, ray.direction, p.center, R);
-      if (t > 0) {
+      if (kbActive) {
+        // キーボード操作：A/D で旋回、W/S で前進・後退
+        if (kbTurn) {
+          Q_TMP.setFromAxisAngle(player.dir, -kbTurn * 2.8 * dt);
+          player.heading.applyQuaternion(Q_TMP);
+          player.heading.addScaledVector(player.dir, -player.heading.dot(player.dir)).normalize();
+        }
+        const f = kbFwd !== 0 ? kbFwd : 1; // 旋回だけでも前へ進む
+        player.aiTarget.copy(player.pos).addScaledVector(player.heading, f * 600);
+        player.hasTarget = true;
+      } else if (t > 0) {
         // 地面クリック → その地点へ歩く
         player.aiTarget.copy(ray.origin).addScaledVector(ray.direction, t);
         player.hasTarget = true;
-        jumpRequested = false;
       } else {
-        // 空に向かっている → 押した瞬間ならジャンプ
         player.aiTarget.copy(ray.origin).addScaledVector(ray.direction, camState.pos.distanceTo(player.pos) + 600);
         player.hasTarget = true;
-        if (jumpRequested && player.jumpCooldown <= 0) {
-          const speed = maxSpeedFor(player.r) * 2.8 + 300;
-          const loss = massOf(player.r) * 0.04;
-          player.r = radiusFromMass(Math.max(massOf(PLAYER_START_R * 0.8), massOf(player.r) - loss));
-          toFly(player, V().copy(ray.direction).multiplyScalar(speed));
-          player.jumpCooldown = 1;
-          sndJump();
-          burst(player.pos, 0xaaddff, 10, 200);
-        }
-        jumpRequested = false;
       }
+      // 空クリック → ジャンプ（キーボード操作中でも有効）
+      if (t <= 0 && jumpRequested && player.jumpCooldown <= 0) {
+        const speed = maxSpeedFor(player.r) * 2.8 + 300;
+        const loss = massOf(player.r) * 0.04;
+        player.r = radiusFromMass(Math.max(massOf(PLAYER_START_R * 0.8), massOf(player.r) - loss));
+        toFly(player, V().copy(ray.direction).multiplyScalar(speed));
+        player.jumpCooldown = 1;
+        sndJump();
+        burst(player.pos, 0xaaddff, 10, 200);
+      }
+      jumpRequested = false;
     } else {
-      // 飛行中：ポインタの方向へ空中制御
-      player.aiTarget.copy(ray.origin).addScaledVector(ray.direction, camState.pos.distanceTo(player.pos) + 600);
-      player.hasTarget = true;
+      // 飛行中：キーボードはカメラ基準、なければポインタの方向へ空中制御
+      if (kbActive) {
+        TMP_A.copy(camState.look).sub(camState.pos).normalize();      // 前
+        TMP_B.crossVectors(TMP_A, camState.up).normalize();           // 右
+        TMP_C.set(0, 0, 0).addScaledVector(TMP_A, kbFwd).addScaledVector(TMP_B, kbTurn);
+        if (TMP_C.lengthSq() > 0.01) {
+          player.aiTarget.copy(player.pos).addScaledVector(TMP_C.normalize(), 600);
+          player.hasTarget = true;
+        } else {
+          player.hasTarget = false;
+        }
+      } else {
+        player.aiTarget.copy(ray.origin).addScaledVector(ray.direction, camState.pos.distanceTo(player.pos) + 600);
+        player.hasTarget = true;
+      }
       jumpRequested = false;
     }
   } else {
