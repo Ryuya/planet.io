@@ -22,9 +22,12 @@ const Q_TMP = new THREE.Quaternion();
 
 // ---------- 設定 ----------
 const WORLD = { w: 14000, h: 10000, ySpan: 1800 };
-const PLANET_COUNT = 10;
+const PLANET_COUNT = 16;
 const BOT_COUNT = 12;
-const FREE_DEBRIS_TARGET = 380;
+const FREE_DEBRIS_TARGET = 450;
+const JUMP_CD = 5;             // ジャンプのクールタイム（秒）
+const WALL_TTL = 7;            // 軌跡の壁の寿命（秒）
+const WALL_MIN_R = 20;         // 壁を使える最小サイズ
 const GRAV_K = 150;            // 惑星表面での引力加速度
 const EAT_RATIO = 1.12;
 const PLAYER_START_R = 12;
@@ -234,6 +237,7 @@ let planets = [];
 let debris = [];
 let movers = [];
 let particles = [];
+let walls = [];   // 軌跡の壁 {owner, pos, born, r, _spr}
 let player = null;
 let gameState = 'menu'; // menu | playing | dead
 let playTime = 0;
@@ -259,12 +263,13 @@ canvas.addEventListener('pointerdown', e => {
   initAudio();
 });
 window.addEventListener('pointerup', () => { pointer.down = false; });
-const keys = { w: false, a: false, s: false, d: false };
+const keys = { w: false, a: false, s: false, d: false, e: false };
 const KEYMAP = {
   KeyW: 'w', ArrowUp: 'w',
   KeyA: 'a', ArrowLeft: 'a',
   KeyS: 's', ArrowDown: 's',
   KeyD: 'd', ArrowRight: 'd',
+  KeyE: 'e',
 };
 window.addEventListener('keydown', e => {
   if (e.code === 'Space') { keyBoost = true; e.preventDefault(); }
@@ -280,17 +285,21 @@ window.addEventListener('keyup', e => {
 
 const boostBtn = document.getElementById('boostBtn');
 const dropBtn = document.getElementById('dropBtn');
+const wallBtn = document.getElementById('wallBtn');
 let btnBoost = false;
+let btnWall = false;
 function showTouchButtons(show) {
   boostBtn.classList.toggle('hidden', !show);
   dropBtn.classList.toggle('hidden', !show);
+  wallBtn.classList.toggle('hidden', !show);
 }
 window.addEventListener('touchstart', () => {
   if (!isTouch) { isTouch = true; if (gameState === 'playing') showTouchButtons(true); }
 }, { passive: true });
 boostBtn.addEventListener('pointerdown', e => { btnBoost = true; boostBtn.classList.add('pressed'); e.stopPropagation(); e.preventDefault(); });
-window.addEventListener('pointerup', () => { btnBoost = false; boostBtn.classList.remove('pressed'); });
+window.addEventListener('pointerup', () => { btnBoost = false; boostBtn.classList.remove('pressed'); btnWall = false; wallBtn.classList.remove('pressed'); });
 dropBtn.addEventListener('pointerdown', e => { dropRequested = true; e.stopPropagation(); e.preventDefault(); });
+wallBtn.addEventListener('pointerdown', e => { btnWall = true; wallBtn.classList.add('pressed'); e.stopPropagation(); e.preventDefault(); });
 
 const raycaster = new THREE.Raycaster();
 const ndc = new THREE.Vector2();
@@ -375,7 +384,7 @@ function findPlanetSpot(r) {
     let ok = true;
     for (const p of planets) {
       const dx = p.center.x - x, dz = p.center.z - z;
-      if (Math.hypot(dx, dz) < p.r + r + 900) { ok = false; break; }
+      if (Math.hypot(dx, dz) < p.r + r + 650) { ok = false; break; }
     }
     if (ok) return { x, z };
   }
@@ -406,6 +415,8 @@ function createMover(opts) {
     flyIdle: 0,
     inputActive: false,
     dropping: false,
+    walling: false,
+    lastWallPos: null,
     dead: false,
     maxR: opts.r,
     eaten: 0,
@@ -448,8 +459,10 @@ function initWorld() {
   debris = [];
   movers = [];
   particles = [];
+  while (walls.length) removeWallAt(0);
   for (let i = 0; i < PLANET_COUNT; i++) {
-    const r = i < 3 ? rand(150, 220) : rand(220, 520);
+    // 小型の星を厚めに：序盤の足場＆中盤の「食べ頃」になる
+    const r = i < 6 ? rand(90, 200) : i < 11 ? rand(200, 340) : rand(340, 540);
     const spot = findPlanetSpot(r);
     spawnPlanet(r, spot.x, spot.z);
   }
@@ -530,7 +543,7 @@ function landOn(m, p) {
   m.vel.set(0, 0, 0);
   m.dropping = false;
   m.flyIdle = 0;
-  m.jumpCooldown = 0.4;
+  m.jumpCooldown = Math.max(m.jumpCooldown, 0.4); // 着地してもクールタイムは残る
   burst(m.pos, 0xffffff, 8, 120);
   if (m === player) sndLand();
 }
@@ -747,6 +760,7 @@ function updateBotAI(m, now) {
   m.ai.decideAt = now + rand(0.15, 0.35);
   m.boost = false;
   m.hasTarget = false;
+  m.walling = false;
 
   // 1) 脅威から逃げる
   let threat = null, threatD = Infinity;
@@ -785,6 +799,8 @@ function updateBotAI(m, now) {
     m.aiTarget.copy(prey.pos);
     m.hasTarget = true;
     m.boost = m.r > 40 && Math.random() < 0.3;
+    // 大物 Bot は獲物を壁で囲おうとする
+    m.walling = m.r > 60 && m.r > prey.r * 1.4 && Math.random() < 0.5;
     return;
   }
 
@@ -849,7 +865,72 @@ function botJump(m, targetPlanet) {
   }
   const speed = maxSpeedFor(m.r) * 2.8 + 300;
   toFly(m, V().copy(d).multiplyScalar(speed));
-  m.jumpCooldown = 1;
+  m.jumpCooldown = JUMP_CD;
+}
+
+// ---------- 軌跡の壁 ----------
+function removeWallAt(i) {
+  const w = walls[i];
+  if (w._spr) {
+    scene.remove(w._spr);
+    w._spr.material.dispose();
+  }
+  walls.splice(i, 1);
+}
+
+function updateWalls(dt) {
+  // 設置：walling 中のムーバーは移動の軌跡に壁を残す（質量を消費）
+  for (const m of movers) {
+    if (m.dead || !m.walling || m.r <= WALL_MIN_R) continue;
+    const loss = massOf(m.r) * 0.03 * dt;
+    m.r = radiusFromMass(Math.max(massOf(WALL_MIN_R * 0.9), massOf(m.r) - loss));
+    const spacing = Math.max(m.r * 0.8, 16);
+    if (!m.lastWallPos || m.lastWallPos.distanceTo(m.pos) > spacing) {
+      walls.push({ owner: m, pos: m.pos.clone(), born: simNow, r: Math.max(m.r * 0.65, 12), _spr: null });
+      if (!m.lastWallPos) m.lastWallPos = new THREE.Vector3();
+      m.lastWallPos.copy(m.pos);
+    }
+  }
+  while (walls.length > 600) removeWallAt(0);
+
+  // 寿命切れ・持ち主死亡で消滅
+  for (let i = walls.length - 1; i >= 0; i--) {
+    const w = walls[i];
+    if (simNow - w.born > WALL_TTL || w.owner.dead) removeWallAt(i);
+  }
+
+  // 衝突：持ち主以外は通れない。持ち主より十分大きければ壊せる
+  for (const m of movers) {
+    if (m.dead) continue;
+    for (let i = walls.length - 1; i >= 0; i--) {
+      const w = walls[i];
+      if (w.owner === m) continue;
+      const minD = m.r * 0.7 + w.r;
+      const dx = m.pos.x - w.pos.x; if (dx > minD || dx < -minD) continue;
+      const dz = m.pos.z - w.pos.z; if (dz > minD || dz < -minD) continue;
+      const dy = m.pos.y - w.pos.y; if (dy > minD || dy < -minD) continue;
+      const d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 >= minD * minD) continue;
+      if (m.r > w.owner.r * 1.15) {
+        // 大きい相手は壁を突き破る
+        burst(w.pos, w.owner.color, 4, 150);
+        removeWallAt(i);
+        continue;
+      }
+      // 押し戻す
+      const d = Math.sqrt(Math.max(d2, 1));
+      TMP_A.set(dx / d, dy / d, dz / d);
+      m.pos.copy(w.pos).addScaledVector(TMP_A, minD);
+      const vn = m.vel.dot(TMP_A);
+      if (vn < 0) m.vel.addScaledVector(TMP_A, -vn);
+      if (m.state === 'walk' && m.planet) {
+        // 球面上に戻す
+        m.dir.copy(m.pos).sub(m.planet.center).normalize();
+        m.pos.copy(m.planet.center).addScaledVector(m.dir, m.planet.r + m.r * SINK);
+        m.heading.addScaledVector(m.dir, -m.heading.dot(m.dir)).normalize();
+      }
+    }
+  }
 }
 
 // ---------- 捕食 ----------
@@ -873,6 +954,18 @@ function resolveEating() {
         for (const s of small.stuck.slice(-6)) addStuck(big, s.emoji, s.size / 1.7);
         addStuck(big, '💫', clamp(small.r * 0.3, 6, 30));
         burst(small.pos, small.color, 20, 300);
+        // 食べられた星は小物をばら撒く（snake.io 風）
+        const dropN = Math.round(clamp(small.r / 5, 4, 14));
+        for (let k = 0; k < dropN; k++) {
+          const t = DEBRIS_TIERS[small.r > 60 && Math.random() < 0.4 ? 1 : 0];
+          debris.push({
+            planet: null, dir: null,
+            pos: small.pos.clone().addScaledVector(randomDir3(), rand(small.r, small.r * 2.5)),
+            r: rand(t.rMin, t.rMax),
+            emoji: pick(t.emojis),
+            dead: false,
+          });
+        }
         if (big === player) sndEatBig();
         if (small === player) onPlayerDeath(big);
         if (small.bot) setTimeout(() => spawnBot(), rand(2000, 5000));
@@ -894,7 +987,7 @@ function maintainWorld(dt) {
 
   const target = FREE_DEBRIS_TARGET + planets.length * 55;
   const missing = target - debris.length;
-  for (let i = 0; i < Math.min(missing, 30); i++) {
+  for (let i = 0; i < Math.min(missing, 35); i++) {
     if (planets.length && Math.random() < 0.7) {
       spawnDebrisOnPlanet(pick(planets), Math.random() < 0.3 ? 1 : 0);
     } else {
@@ -920,6 +1013,16 @@ function maintainWorld(dt) {
       const spot = findPlanetSpot(r);
       spawnPlanet(r, spot.x, spot.z);
       announce('🪐 新しい大きな惑星が現れた！');
+    }
+  }
+
+  // 「食べ頃」の星（自分より小さい星）も常に供給する
+  if (biggest > 120 && planets.length < PLANET_COUNT + 6) {
+    const snacks = planets.filter(p => !p.dead && p.r < biggest * 0.95 && p.r > biggest * 0.25).length;
+    if (snacks < 3) {
+      const r = clamp(biggest * rand(0.4, 0.8), 80, 700);
+      const spot = findPlanetSpot(r);
+      spawnPlanet(r, spot.x, spot.z);
     }
   }
 
@@ -1123,6 +1226,19 @@ function syncScene(dt) {
     obj.visible = !(m.protect > 0 && Math.sin(simNow * 12) > 0.3);
   }
 
+  // 軌跡の壁
+  for (const w of walls) {
+    if (!w._spr) {
+      w._spr = new THREE.Sprite(glowMaterial(w.owner.color).clone());
+      scene.add(w._spr);
+    }
+    w._spr.position.copy(w.pos);
+    const fade = clamp((WALL_TTL - (simNow - w.born)) / 2, 0, 1);
+    w._spr.material.opacity = 0.75 * fade;
+    const s = w.r * 2.8;
+    w._spr.scale.set(s, s, 1);
+  }
+
   for (const p of particles) {
     p.age += dt;
     p.pos.addScaledVector(p.vel, dt);
@@ -1234,7 +1350,8 @@ function update(dt) {
 
     // 直近に何か操作していれば「操縦中」＝空中フルコントロール
     const pointerRecent = (performance.now() - lastPointerActivity) < 1500;
-    player.inputActive = kbActive || pointer.down || keyBoost || btnBoost || pointerRecent;
+    player.inputActive = kbActive || pointer.down || keyBoost || btnBoost || pointerRecent || keys.e || btnWall;
+    player.walling = keys.e || btnWall;
 
     const ray = pointerRay();
     if (player.state === 'walk' && player.planet) {
@@ -1265,7 +1382,7 @@ function update(dt) {
         const loss = massOf(player.r) * 0.04;
         player.r = radiusFromMass(Math.max(massOf(PLAYER_START_R * 0.8), massOf(player.r) - loss));
         toFly(player, V().copy(ray.direction).multiplyScalar(speed));
-        player.jumpCooldown = 1;
+        player.jumpCooldown = JUMP_CD;
         sndJump();
         burst(player.pos, 0xaaddff, 10, 200);
       }
@@ -1305,6 +1422,7 @@ function update(dt) {
     if (m.bot) updateBotAI(m, simNow);
     updateMover(m, dt);
   }
+  updateWalls(dt);
   resolveEating();
   maintainWorld(dt);
 
@@ -1327,6 +1445,14 @@ function updateHud(dt) {
   const st = stageOf(player.r);
   document.getElementById('stageLabel').textContent = st.name;
   document.getElementById('sizeLabel').textContent = `サイズ ${Math.round(player.r)} ／ 吸収 ${player.eaten}`;
+  const jl = document.getElementById('jumpLabel');
+  if (player.jumpCooldown > 0) {
+    jl.textContent = `ジャンプ ⏳ ${Math.ceil(player.jumpCooldown)}秒`;
+    jl.className = 'cd';
+  } else {
+    jl.textContent = 'ジャンプ ✅';
+    jl.className = '';
+  }
 
   const ranked = movers.filter(m => !m.dead).sort((a, b) => b.r - a.r).slice(0, 8);
   const list = document.getElementById('lbList');

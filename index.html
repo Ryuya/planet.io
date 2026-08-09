@@ -16,17 +16,19 @@
   <div id="stats">
     <div id="stageLabel">いん石</div>
     <div id="sizeLabel">サイズ 0</div>
+    <div id="jumpLabel"></div>
   </div>
   <div id="leaderboard">
     <div class="lb-title">🏆 ランキング</div>
     <ol id="lbList"></ol>
   </div>
-  <div id="hint">WASD・地面クリックで歩く / 空クリックでジャンプ / 飛行中Sで急降下 / 長押し・Spaceブースト / M ミュート</div>
+  <div id="hint">WASD・クリックで移動 / 空クリックでジャンプ(CD5秒) / Sで急降下 / Eで壁 / Spaceブースト / M ミュート</div>
 </div>
 
 <!-- タッチ用ボタン -->
 <div id="boostBtn" class="hidden">🚀</div>
 <div id="dropBtn" class="hidden">⬇️</div>
+<div id="wallBtn" class="hidden">🧱</div>
 
 <!-- スタート画面 -->
 <div id="menu" class="overlay">
@@ -40,6 +42,7 @@
       <div>🚶 地面をクリック（タップ）→ そこへ歩く（WASD・矢印キーでも移動）</div>
       <div>🌌 空をクリック → 引力を振り切ってジャンプ！飛行中は自由に操縦できる</div>
       <div>💥 飛行中に S（スマホは⬇️ボタン）→ 最寄りの星へ急降下</div>
+      <div>🧱 E 長押し（スマホは🧱ボタン）→ 軌跡に壁を残して敵を囲い込め！</div>
       <div>🚀 クリック長押し（スマホは🚀ボタン）でブースト</div>
       <div>✨ 自分より小さいものは何でも吸収できる</div>
       <div>🪐 宇宙では大きな星の引力に捕まって着地する</div>
