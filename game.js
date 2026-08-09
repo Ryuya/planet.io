@@ -227,6 +227,7 @@ const sndEatBig = () => { beep(220, 0.25, 'sawtooth', 0.07); beep(110, 0.4, 'sin
 const sndDeath = () => { beep(300, 0.5, 'sawtooth', 0.1); beep(150, 0.8, 'sine', 0.1); };
 const sndJump = () => beep(500, 0.18, 'square', 0.05);
 const sndLand = () => beep(160, 0.15, 'sine', 0.08);
+const sndDrop = () => { beep(600, 0.12, 'square', 0.06); beep(320, 0.25, 'sawtooth', 0.06); };
 
 // ---------- ゲーム状態 ----------
 let planets = [];
@@ -244,11 +245,17 @@ const pointer = { x: 0, y: 0, down: false };
 let keyBoost = false;
 let isTouch = false;
 let jumpRequested = false;
+let dropRequested = false;
 
-canvas.addEventListener('pointermove', e => { pointer.x = e.clientX; pointer.y = e.clientY; });
+let lastPointerActivity = 0;
+canvas.addEventListener('pointermove', e => {
+  pointer.x = e.clientX; pointer.y = e.clientY;
+  lastPointerActivity = performance.now();
+});
 canvas.addEventListener('pointerdown', e => {
   pointer.x = e.clientX; pointer.y = e.clientY; pointer.down = true;
   jumpRequested = true;
+  lastPointerActivity = performance.now();
   initAudio();
 });
 window.addEventListener('pointerup', () => { pointer.down = false; });
@@ -272,12 +279,18 @@ window.addEventListener('keyup', e => {
 });
 
 const boostBtn = document.getElementById('boostBtn');
+const dropBtn = document.getElementById('dropBtn');
 let btnBoost = false;
+function showTouchButtons(show) {
+  boostBtn.classList.toggle('hidden', !show);
+  dropBtn.classList.toggle('hidden', !show);
+}
 window.addEventListener('touchstart', () => {
-  if (!isTouch) { isTouch = true; if (gameState === 'playing') boostBtn.classList.remove('hidden'); }
+  if (!isTouch) { isTouch = true; if (gameState === 'playing') showTouchButtons(true); }
 }, { passive: true });
 boostBtn.addEventListener('pointerdown', e => { btnBoost = true; boostBtn.classList.add('pressed'); e.stopPropagation(); e.preventDefault(); });
 window.addEventListener('pointerup', () => { btnBoost = false; boostBtn.classList.remove('pressed'); });
+dropBtn.addEventListener('pointerdown', e => { dropRequested = true; e.stopPropagation(); e.preventDefault(); });
 
 const raycaster = new THREE.Raycaster();
 const ndc = new THREE.Vector2();
@@ -390,6 +403,9 @@ function createMover(opts) {
     protect: 3,
     jumpCooldown: 0,
     flyTime: 0,
+    flyIdle: 0,
+    inputActive: false,
+    dropping: false,
     dead: false,
     maxR: opts.r,
     eaten: 0,
@@ -499,6 +515,8 @@ function toFly(m, vel) {
   m.planet = null;
   m.vel.copy(vel);
   m.flyTime = 0;
+  m.flyIdle = 0;
+  m.dropping = false;
 }
 
 function landOn(m, p) {
@@ -510,6 +528,8 @@ function landOn(m, p) {
   if (TMP_A.lengthSq() > 1) m.heading.copy(TMP_A).normalize();
   else m.heading.copy(anyTangent(m.dir));
   m.vel.set(0, 0, 0);
+  m.dropping = false;
+  m.flyIdle = 0;
   m.jumpCooldown = 0.4;
   burst(m.pos, 0xffffff, 8, 120);
   if (m === player) sndLand();
@@ -615,9 +635,12 @@ function updateMover(m, dt) {
     }
   } else {
     // --- 飛行：万有引力 ---
-    // 滞空が長いほど引力が強まる（浮きっぱなし防止）
     m.flyTime += dt;
-    const gravMul = 1 + Math.min(m.flyTime * 0.7, 3.5);
+    // 入力がある間は自由飛行。無操作が続いたときだけ引力が強まって落下する
+    const active = m.bot ? (m.hasTarget && m.flyTime < 4) : m.inputActive;
+    m.flyIdle = active ? 0 : m.flyIdle + dt;
+    const gravMul = 1 + Math.min(m.flyIdle * 0.9, 3.5);
+    const gravCap = (active && !m.dropping) ? 350 : 900;
     let nearestP = null, nearestD = Infinity, influenced = false;
     for (const p of planets) {
       if (p.dead) continue;
@@ -628,7 +651,7 @@ function updateMover(m, dt) {
         // ゲーム的な万有引力：減衰を緩めて（1/d^1.5）遠くからでも捕まるように
         if (d < p.r * 12) {
           influenced = true;
-          const acc = Math.min(GRAV_K * (p.r * p.r) / Math.pow(d, 1.5) * gravMul, 900);
+          const acc = Math.min(GRAV_K * (p.r * p.r) / Math.pow(d, 1.5) * gravMul, gravCap);
           m.vel.addScaledVector(TMP_A.multiplyScalar(1 / d), acc * dt);
         }
         // 着地
@@ -643,24 +666,32 @@ function updateMover(m, dt) {
     }
 
     if (m.state === 'fly') {
-      // 着地できる星がある場合、空中制御は数秒で「燃料切れ」して必ず落ちる。
-      // 着地できる星がない（自分が最大級）場合は自由に飛び回れる。
       const canLand = !!nearestP;
-      const ctrl = canLand ? Math.max(0, 1 - Math.max(0, m.flyTime - 4) / 2) : 1;
-      if (m.hasTarget && ctrl > 0) {
-        TMP_A.copy(m.aiTarget).sub(m.pos);
-        const l = TMP_A.length();
-        if (l > 1) m.vel.addScaledVector(TMP_A.multiplyScalar(1 / l), maxV * 1.3 * ctrl * dt);
-      }
-      // 燃料切れ後は減速して引力に捕まる（軌道に乗って回り続けない）
-      if (canLand && m.flyTime > 5) m.vel.multiplyScalar(Math.pow(0.6, dt));
-      // どの星の影響圏にも入っていない → 最寄りの星へ弱く引かれる
-      if (canLand && !influenced) {
+      if (m.dropping && canLand) {
+        // ヒップドロップ：最寄りの星へ一直線に急降下
+        const dropSpeed = maxV * 4 + 500;
         TMP_A.copy(nearestP.center).sub(m.pos).normalize();
-        m.vel.addScaledVector(TMP_A, 80 * gravMul * dt);
+        m.vel.copy(TMP_A).multiplyScalar(dropSpeed);
+        if (Math.random() < 0.6) burst(m.pos, 0xffe9a8, 1, 80);
+      } else {
+        m.dropping = false;
+        // 入力中はフルコントロール、放置時のみ減衰
+        const ctrl = active ? 1 : (canLand ? Math.max(0, 1 - Math.max(0, m.flyIdle - 1) / 2) : 1);
+        if (m.hasTarget && ctrl > 0) {
+          TMP_A.copy(m.aiTarget).sub(m.pos);
+          const l = TMP_A.length();
+          if (l > 1) m.vel.addScaledVector(TMP_A.multiplyScalar(1 / l), maxV * (active ? 2.6 : 1.3) * ctrl * dt);
+        }
+        // 放置が続いたら減速して引力に捕まる（軌道に乗って回り続けない）
+        if (canLand && !active && m.flyIdle > 2.5) m.vel.multiplyScalar(Math.pow(0.6, dt));
+        // どの星の影響圏にも入っていない → 最寄りの星へ弱く引かれる
+        if (canLand && !influenced && !active) {
+          TMP_A.copy(nearestP.center).sub(m.pos).normalize();
+          m.vel.addScaledVector(TMP_A, 80 * gravMul * dt);
+        }
+        const vmax = maxV * 3.2 + 250;
+        if (m.vel.length() > vmax) m.vel.setLength(vmax);
       }
-      const vmax = maxV * 3.2 + 200;
-      if (m.vel.length() > vmax) m.vel.setLength(vmax);
       m.pos.addScaledVector(m.vel, dt);
 
       // 世界の外に出ない
@@ -878,7 +909,7 @@ function onPlayerDeath(killer) {
     `吸収した数: <b>${player.eaten}</b> ／ 生存時間: <b>${formatTime(playTime)}</b>`;
   document.getElementById('dead').classList.remove('hidden');
   document.getElementById('hud').classList.add('hidden');
-  boostBtn.classList.add('hidden');
+  showTouchButtons(false);
   player = null;
 }
 
@@ -1174,6 +1205,10 @@ function update(dt) {
     const kbFwd = (keys.w ? 1 : 0) - (keys.s ? 1 : 0);
     const kbActive = kbTurn !== 0 || kbFwd !== 0;
 
+    // 直近に何か操作していれば「操縦中」＝空中フルコントロール
+    const pointerRecent = (performance.now() - lastPointerActivity) < 1500;
+    player.inputActive = kbActive || pointer.down || keyBoost || btnBoost || pointerRecent;
+
     const ray = pointerRay();
     if (player.state === 'walk' && player.planet) {
       const p = player.planet;
@@ -1209,11 +1244,18 @@ function update(dt) {
       }
       jumpRequested = false;
     } else {
-      // 飛行中：キーボードはカメラ基準、なければポインタの方向へ空中制御
-      if (kbActive) {
+      // 飛行中：S / ⬇️ボタンでヒップドロップ（最寄りの星へ急降下）
+      if ((keys.s || dropRequested) && !player.dropping) {
+        player.dropping = true;
+        sndDrop();
+        burst(player.pos, 0xffaa50, 8, 150);
+      }
+      // キーボードはカメラ基準（W前・A左・D右）、なければポインタの方向へ空中制御
+      const kbFly = (keys.w ? 1 : 0); // S はドロップに使うので前進のみ
+      if (kbFly || kbTurn) {
         TMP_A.copy(camState.look).sub(camState.pos).normalize();      // 前
         TMP_B.crossVectors(TMP_A, camState.up).normalize();           // 右
-        TMP_C.set(0, 0, 0).addScaledVector(TMP_A, kbFwd).addScaledVector(TMP_B, kbTurn);
+        TMP_C.set(0, 0, 0).addScaledVector(TMP_A, kbFly).addScaledVector(TMP_B, kbTurn);
         if (TMP_C.lengthSq() > 0.01) {
           player.aiTarget.copy(player.pos).addScaledVector(TMP_C.normalize(), 600);
           player.hasTarget = true;
@@ -1226,8 +1268,10 @@ function update(dt) {
       }
       jumpRequested = false;
     }
+    dropRequested = false;
   } else {
     jumpRequested = false;
+    dropRequested = false;
   }
 
   for (const m of movers) {
@@ -1346,7 +1390,7 @@ function startGame() {
   document.getElementById('menu').classList.add('hidden');
   document.getElementById('dead').classList.add('hidden');
   document.getElementById('hud').classList.remove('hidden');
-  if (isTouch) boostBtn.classList.remove('hidden');
+  if (isTouch) showTouchButtons(true);
   announce('✨ 地面をクリックで歩く ／ 空をクリックでジャンプ！');
 }
 
