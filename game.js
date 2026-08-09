@@ -1,12 +1,11 @@
 'use strict';
 /* ============================================================
  * PLANET.io — 塊魂 × snake.io 風 3D 惑星吸収ゲーム (Three.js)
- *  - 小さな隕石から始まり、小物を吸収して成長
- *  - 吸収した物は球体の表面に 3D でくっつき「オリジナル惑星」になる
- *  - 大きい惑星の引力に捕まって着地、やがてその星ごと飲み込む
+ *  - 惑星の「地表」を万有引力で歩き回る（マリオギャラクシー風）
+ *  - 地面をクリック → そこへ歩く ／ 空をクリック → ジャンプ
+ *  - 宇宙空間では惑星の引力に引かれて着地する
+ *  - 小物を吸収して成長、やがて足元の星ごと飲み込む
  *  - Bot がコールドスタートを埋める
- *
- * シミュレーションは平面 (x, y) で行い、3D では (x, 0, y) に配置する。
  * ============================================================ */
 
 // ---------- ユーティリティ ----------
@@ -15,18 +14,23 @@ const rand = (a, b) => a + Math.random() * (b - a);
 const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
 const lerp = (a, b, t) => a + (b - a) * t;
 const pick = arr => arr[(Math.random() * arr.length) | 0];
-const hypot = Math.hypot;
+
+const V = () => new THREE.Vector3();
+// 使い回し用テンポラリ（関数をまたいで保持しないこと）
+const TMP_A = V(), TMP_B = V(), TMP_C = V(), TMP_D = V(), TMP_E = V();
+const Q_TMP = new THREE.Quaternion();
 
 // ---------- 設定 ----------
-const WORLD = { w: 14000, h: 10000 };
+const WORLD = { w: 14000, h: 10000, ySpan: 1800 };
 const PLANET_COUNT = 10;
 const BOT_COUNT = 12;
-const FREE_DEBRIS_TARGET = 450;
+const FREE_DEBRIS_TARGET = 260;
 const GRAV_K = 150;            // 惑星表面での引力加速度
-const EAT_RATIO = 1.12;        // 相手よりこの倍率大きければ吸収できる
+const EAT_RATIO = 1.12;
 const PLAYER_START_R = 12;
 const BLACKHOLE_R = 700;
-const MAX_STUCK = 40;          // 表面にくっつく小物の最大数
+const MAX_STUCK = 40;
+const SINK = 0.75;             // 球がどれだけ地面に沈むか（中心高さ = p.r + m.r*SINK）
 
 const STAGES = [
   { r: 0,   name: 'いん石' },
@@ -62,9 +66,9 @@ const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x05060f);
 scene.fog = new THREE.Fog(0x05060f, 6000, 16000);
 
-const cam3 = new THREE.PerspectiveCamera(58, 1, 2, 30000);
-scene.add(new THREE.AmbientLight(0x8899cc, 0.55));
-const sun = new THREE.DirectionalLight(0xffffff, 0.95);
+const cam3 = new THREE.PerspectiveCamera(62, 1, 1, 30000);
+scene.add(new THREE.AmbientLight(0x8899cc, 0.7));
+const sun = new THREE.DirectionalLight(0xffffff, 0.85);
 sun.position.set(0.4, 1, 0.35);
 scene.add(sun);
 
@@ -130,15 +134,13 @@ function planetTexture(hue) {
   grad.addColorStop(1, `hsl(${hue + 25}, 50%, 38%)`);
   g.fillStyle = grad;
   g.fillRect(0, 0, 256, 128);
-  // まだら模様とクレーター
   for (let i = 0; i < 26; i++) {
     g.fillStyle = `hsla(${hue + rand(-30, 30)}, 50%, ${rand(28, 68)}%, ${rand(0.12, 0.3)})`;
     g.beginPath();
     g.ellipse(rand(0, 256), rand(0, 128), rand(8, 42), rand(5, 18), 0, 0, TAU);
     g.fill();
   }
-  const tex = new THREE.CanvasTexture(c);
-  return tex;
+  return new THREE.CanvasTexture(c);
 }
 
 function nameSprite(name) {
@@ -162,7 +164,6 @@ function nameSprite(name) {
   return spr;
 }
 
-// 共有ジオメトリ
 const sphereGeo = new THREE.SphereGeometry(1, 40, 26);
 
 const _hslCtx = document.createElement('canvas').getContext('2d');
@@ -171,7 +172,7 @@ function hslToHex(h, s, l) {
   const key = `${h | 0},${s},${l}`;
   if (_hslCache.has(key)) return _hslCache.get(key);
   _hslCtx.fillStyle = `hsl(${h}, ${s}%, ${l}%)`;
-  const v = parseInt(_hslCtx.fillStyle.slice(1), 16); // #rrggbb に正規化される
+  const v = parseInt(_hslCtx.fillStyle.slice(1), 16);
   _hslCache.set(key, v);
   return v;
 }
@@ -179,36 +180,26 @@ function hslToHex(h, s, l) {
 // ---------- 背景（星・星雲・世界の境界） ----------
 (function makeBackground() {
   const pts = [];
-  for (let i = 0; i < 2400; i++) {
+  for (let i = 0; i < 2600; i++) {
     pts.push(
-      rand(-3000, WORLD.w + 3000),
-      Math.random() < 0.75 ? rand(-4500, -500) : rand(1200, 5000),
-      rand(-3000, WORLD.h + 3000)
+      rand(-4000, WORLD.w + 4000),
+      Math.random() < 0.5 ? rand(-6000, -800) : rand(800, 6000),
+      rand(-4000, WORLD.h + 4000)
     );
   }
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
-  const stars = new THREE.Points(geo, new THREE.PointsMaterial({ color: 0xffffff, size: 9, transparent: true, opacity: 0.85, fog: false }));
-  scene.add(stars);
+  scene.add(new THREE.Points(geo, new THREE.PointsMaterial({ color: 0xffffff, size: 9, transparent: true, opacity: 0.85, fog: false })));
 
-  // 星雲
-  for (let i = 0; i < 7; i++) {
+  for (let i = 0; i < 8; i++) {
     const hue = pick([220, 260, 290, 200, 320]);
     const spr = new THREE.Sprite(glowMaterial(hslToHex(hue, 70, 45)).clone());
-    spr.material.opacity = 0.16;
-    spr.position.set(rand(0, WORLD.w), rand(-5000, -2500), rand(0, WORLD.h));
+    spr.material.opacity = 0.14;
+    spr.position.set(rand(0, WORLD.w), rand(-6000, 6000) > 0 ? rand(2500, 5000) : rand(-5000, -2500), rand(0, WORLD.h));
     const s = rand(3000, 6000);
     spr.scale.set(s, s, 1);
     scene.add(spr);
   }
-
-  // 世界の境界線
-  const b = new THREE.BufferGeometry().setFromPoints([
-    new THREE.Vector3(0, 0, 0), new THREE.Vector3(WORLD.w, 0, 0),
-    new THREE.Vector3(WORLD.w, 0, WORLD.h), new THREE.Vector3(0, 0, WORLD.h),
-    new THREE.Vector3(0, 0, 0),
-  ]);
-  scene.add(new THREE.Line(b, new THREE.LineBasicMaterial({ color: 0x4a5ac0, transparent: true, opacity: 0.5 })));
 })();
 
 // ---------- サウンド ----------
@@ -234,26 +225,30 @@ function beep(freq, dur, type = 'sine', vol = 0.08) {
 const sndPop = r => beep(clamp(900 - r * 2, 200, 900), 0.08, 'triangle', 0.05);
 const sndEatBig = () => { beep(220, 0.25, 'sawtooth', 0.07); beep(110, 0.4, 'sine', 0.08); };
 const sndDeath = () => { beep(300, 0.5, 'sawtooth', 0.1); beep(150, 0.8, 'sine', 0.1); };
+const sndJump = () => beep(500, 0.18, 'square', 0.05);
+const sndLand = () => beep(160, 0.15, 'sine', 0.08);
 
 // ---------- ゲーム状態 ----------
 let planets = [];
 let debris = [];
-let movers = [];   // プレイヤー + Bot
+let movers = [];
 let particles = [];
 let player = null;
 let gameState = 'menu'; // menu | playing | dead
 let playTime = 0;
 let apexAnnounced = false;
-const camFollow = { x: WORLD.w / 2, y: WORLD.h / 2, dist: 900 };
+let simNow = 0;
 
 // ---------- 入力 ----------
 const pointer = { x: 0, y: 0, down: false };
 let keyBoost = false;
 let isTouch = false;
+let jumpRequested = false;
 
 canvas.addEventListener('pointermove', e => { pointer.x = e.clientX; pointer.y = e.clientY; });
 canvas.addEventListener('pointerdown', e => {
   pointer.x = e.clientX; pointer.y = e.clientY; pointer.down = true;
+  jumpRequested = true;
   initAudio();
 });
 window.addEventListener('pointerup', () => { pointer.down = false; });
@@ -271,47 +266,50 @@ window.addEventListener('touchstart', () => {
 boostBtn.addEventListener('pointerdown', e => { btnBoost = true; boostBtn.classList.add('pressed'); e.stopPropagation(); e.preventDefault(); });
 window.addEventListener('pointerup', () => { btnBoost = false; boostBtn.classList.remove('pressed'); });
 
-// 画面座標 → 平面 y=0 上のワールド座標
 const raycaster = new THREE.Raycaster();
 const ndc = new THREE.Vector2();
-function screenToWorld(sx, sy) {
-  ndc.set((sx / viewW) * 2 - 1, -(sy / viewH) * 2 + 1);
+function pointerRay() {
+  ndc.set((pointer.x / viewW) * 2 - 1, -(pointer.y / viewH) * 2 + 1);
   raycaster.setFromCamera(ndc, cam3);
-  const o = raycaster.ray.origin, d = raycaster.ray.direction;
-  if (Math.abs(d.y) < 1e-6) return { x: camFollow.x, y: camFollow.y };
-  const t = -o.y / d.y;
-  return { x: o.x + d.x * t, y: o.z + d.z * t };
+  return raycaster.ray;
+}
+
+// レイと球の交点距離（なければ -1）
+function raySphere(ro, rd, center, R) {
+  TMP_A.copy(center).sub(ro);
+  const b = TMP_A.dot(rd);
+  const c = TMP_A.lengthSq() - R * R;
+  const disc = b * b - c;
+  if (disc < 0) return -1;
+  const t = b - Math.sqrt(disc);
+  return t > 0 ? t : -1;
 }
 
 // ---------- 生成 ----------
-function spawnPlanet(r, x, y) {
-  const hue = rand(0, 360);
+function randomDir3() {
+  const z = rand(-1, 1), a = rand(0, TAU), s = Math.sqrt(1 - z * z);
+  return new THREE.Vector3(s * Math.cos(a), z, s * Math.sin(a));
+}
+
+function anyTangent(dir) {
+  const t = Math.abs(dir.y) < 0.9 ? TMP_A.set(0, 1, 0) : TMP_A.set(1, 0, 0);
+  return V().crossVectors(t, dir).normalize();
+}
+
+function spawnPlanet(r, x, z) {
   const p = {
-    x, y, r,
-    hue,
+    center: new THREE.Vector3(x, 0, z),
+    r,
+    hue: rand(0, 360),
     ring: Math.random() < 0.35,
     ringHue: rand(0, 360),
     dead: false,
   };
   planets.push(p);
-  const count = Math.round(r / 10) + 10;
+  const count = Math.round(r / 6) + 14;
   for (let i = 0; i < count; i++) {
     const tier = r > 350 && Math.random() < 0.25 ? 2 : (Math.random() < 0.35 ? 1 : 0);
     spawnDebrisOnPlanet(p, tier);
-  }
-  // 惑星の周囲にも小物を散らす（近づくほど賑やかに）
-  const around = Math.round(r / 12) + 10;
-  for (let i = 0; i < around; i++) {
-    const t = DEBRIS_TIERS[Math.random() < 0.8 ? 0 : 1];
-    const a = rand(0, TAU);
-    const d = r * rand(1.2, 2.8);
-    debris.push({
-      x: clamp(p.x + Math.cos(a) * d, 60, WORLD.w - 60),
-      y: clamp(p.y + Math.sin(a) * d, 60, WORLD.h - 60),
-      r: rand(t.rMin, t.rMax),
-      emoji: pick(t.emojis),
-      dead: false,
-    });
   }
   return p;
 }
@@ -319,11 +317,11 @@ function spawnPlanet(r, x, y) {
 function spawnDebrisOnPlanet(p, tier) {
   const t = DEBRIS_TIERS[tier];
   const dr = rand(t.rMin, t.rMax);
-  const a = rand(0, TAU);
-  const d = p.r + dr * 0.9;
+  const dir = randomDir3();
   debris.push({
-    x: p.x + Math.cos(a) * d,
-    y: p.y + Math.sin(a) * d,
+    planet: p,
+    dir,
+    pos: V().copy(p.center).addScaledVector(dir, p.r + dr * 0.6),
     r: dr,
     emoji: pick(t.emojis),
     dead: false,
@@ -335,8 +333,9 @@ function spawnFreeDebris() {
   const tier = roll < 0.7 ? 0 : roll < 0.93 ? 1 : 2;
   const t = DEBRIS_TIERS[tier];
   debris.push({
-    x: rand(100, WORLD.w - 100),
-    y: rand(100, WORLD.h - 100),
+    planet: null,
+    dir: null,
+    pos: new THREE.Vector3(rand(100, WORLD.w - 100), rand(-600, 600), rand(100, WORLD.h - 100)),
     r: rand(t.rMin, t.rMax),
     emoji: pick(t.emojis),
     dead: false,
@@ -346,70 +345,72 @@ function spawnFreeDebris() {
 function findPlanetSpot(r) {
   for (let tries = 0; tries < 200; tries++) {
     const x = rand(r + 400, WORLD.w - r - 400);
-    const y = rand(r + 400, WORLD.h - r - 400);
+    const z = rand(r + 400, WORLD.h - r - 400);
     let ok = true;
     for (const p of planets) {
-      if (hypot(p.x - x, p.y - y) < p.r + r + 900) { ok = false; break; }
+      const dx = p.center.x - x, dz = p.center.z - z;
+      if (Math.hypot(dx, dz) < p.r + r + 900) { ok = false; break; }
     }
-    if (ok) return { x, y };
+    if (ok) return { x, z };
   }
-  return { x: rand(600, WORLD.w - 600), y: rand(600, WORLD.h - 600) };
+  return { x: rand(600, WORLD.w - 600), z: rand(600, WORLD.h - 600) };
 }
 
 function createMover(opts) {
+  const planet = opts.planet;
+  const dir = opts.dir || randomDir3();
   const m = {
-    x: opts.x, y: opts.y,
-    vx: 0, vy: 0,
+    state: planet ? 'walk' : 'fly',
+    planet: planet || null,
+    dir,                          // 惑星中心 → 自分の単位ベクトル（walk 時）
+    heading: null,                // 進行方向（接ベクトル、walk 時）
+    pos: V(),
+    vel: V(),                     // fly 時の速度
     r: opts.r,
     color: opts.color != null ? opts.color : pick(PLAYER_COLORS),
     name: opts.name,
     bot: !!opts.bot,
-    stuck: [],           // {emoji, dir(単位ベクトル3D), size}
-    targetX: opts.x, targetY: opts.y,
+    stuck: [],
+    aiTarget: V(),                // 歩行の目標地点（ワールド座標）
+    hasTarget: false,
     boost: false,
     protect: 3,
+    jumpCooldown: 0,
     dead: false,
     maxR: opts.r,
     eaten: 0,
     stage: null,
-    ai: { decideAt: 0, wanderX: opts.x, wanderY: opts.y },
+    ai: { decideAt: 0, migrateAt: simNow + rand(20, 45) },
   };
+  m.heading = anyTangent(dir);
+  if (planet) m.pos.copy(planet.center).addScaledVector(dir, planet.r + m.r * SINK);
+  else m.pos.copy(opts.pos);
   movers.push(m);
   return m;
 }
 
-function spawnPointNearSmallPlanet(selfR) {
-  const sorted = planets.filter(p => !p.dead).sort((a, b) => a.r - b.r);
-  const candidates = sorted.slice(0, Math.max(3, sorted.length >> 1));
-  let fallback = null;
-  for (let tries = 0; tries < 40; tries++) {
-    const p = candidates.length ? pick(candidates) : null;
-    let x, y;
-    if (p) {
-      const a = rand(0, TAU);
-      const d = p.r + selfR + rand(10, 100);
-      x = p.x + Math.cos(a) * d;
-      y = p.y + Math.sin(a) * d;
-    } else {
-      x = rand(400, WORLD.w - 400);
-      y = rand(400, WORLD.h - 400);
-    }
-    x = clamp(x, 100, WORLD.w - 100);
-    y = clamp(y, 100, WORLD.h - 100);
-    if (!fallback) fallback = { x, y };
+function smallPlanetForSpawn(selfR) {
+  const alive = planets.filter(p => !p.dead && p.r > selfR * 2);
+  if (!alive.length) return null;
+  alive.sort((a, b) => a.r - b.r);
+  const candidates = alive.slice(0, Math.max(3, alive.length >> 1));
+  // 大きな敵が少ない星を選ぶ
+  for (let tries = 0; tries < 12; tries++) {
+    const p = pick(candidates);
     let safe = true;
     for (const m of movers) {
-      if (!m.dead && m.r > selfR * EAT_RATIO && hypot(m.x - x, m.y - y) < 900) { safe = false; break; }
+      if (!m.dead && m.r > selfR * EAT_RATIO && m.planet === p) { safe = false; break; }
     }
-    if (safe) return { x, y };
+    if (safe) return p;
   }
-  return fallback || { x: rand(400, WORLD.w - 400), y: rand(400, WORLD.h - 400) };
+  return pick(candidates);
 }
 
 function spawnBot() {
   const r = rand(10, 26);
-  const pos = spawnPointNearSmallPlanet(r);
-  createMover({ x: pos.x, y: pos.y, r, name: pick(BOT_NAMES), bot: true });
+  const p = smallPlanetForSpawn(r);
+  if (p) createMover({ planet: p, r, name: pick(BOT_NAMES), bot: true });
+  else createMover({ pos: new THREE.Vector3(rand(400, WORLD.w - 400), rand(-400, 400), rand(400, WORLD.h - 400)), r, name: pick(BOT_NAMES), bot: true });
 }
 
 function initWorld() {
@@ -420,11 +421,10 @@ function initWorld() {
   for (let i = 0; i < PLANET_COUNT; i++) {
     const r = i < 3 ? rand(150, 220) : rand(220, 520);
     const spot = findPlanetSpot(r);
-    spawnPlanet(r, spot.x, spot.y);
+    spawnPlanet(r, spot.x, spot.z);
   }
   for (let i = 0; i < FREE_DEBRIS_TARGET; i++) spawnFreeDebris();
   for (let i = 0; i < BOT_COUNT; i++) spawnBot();
-  // Bot をあらかじめ少し育てておく（コールドスタート対策）
   for (const m of movers) {
     m.r = rand(10, 60);
     m.maxR = m.r;
@@ -442,12 +442,6 @@ function grow(m, gainedMass) {
   if (m.r > m.maxR) m.maxR = m.r;
 }
 
-function randomDir3() {
-  // 球面上の一様乱数
-  const z = rand(-1, 1), a = rand(0, TAU), s = Math.sqrt(1 - z * z);
-  return new THREE.Vector3(s * Math.cos(a), z, s * Math.sin(a));
-}
-
 function addStuck(m, emoji, size) {
   m.stuck.push({
     emoji,
@@ -457,18 +451,17 @@ function addStuck(m, emoji, size) {
   });
   if (m.stuck.length > MAX_STUCK) {
     const removed = m.stuck.splice(0, m.stuck.length - MAX_STUCK);
-    for (const s of removed) if (s._spr) detachSprite(s._spr);
+    for (const s of removed) if (s._spr && s._spr.parent) s._spr.parent.remove(s._spr);
   }
 }
 
-function burst(x, y, color, n, speed) {
+function burst(pos, color, n, speed) {
   for (let i = 0; i < n; i++) {
     if (particles.length > 220) break;
-    const a = rand(0, TAU);
-    const s = rand(speed * 0.3, speed);
+    const d = randomDir3();
     particles.push({
-      x, y, h: rand(-20, 40),
-      vx: Math.cos(a) * s, vy: Math.sin(a) * s, vh: rand(-40, 120),
+      pos: pos.clone(),
+      vel: d.multiplyScalar(rand(speed * 0.3, speed)),
       life: rand(0.3, 0.8), age: 0,
       size: rand(6, 16), color,
       _spr: null,
@@ -482,119 +475,193 @@ function stageOf(r) {
   return s;
 }
 
-// ---------- 更新（シミュレーションは 2D 平面） ----------
+// ---------- 移動（球面歩行と飛行） ----------
 function maxSpeedFor(r) {
   return 300 * Math.pow(40 / (40 + r), 0.45);
+}
+
+function toFly(m, vel) {
+  m.state = 'fly';
+  m.planet = null;
+  m.vel.copy(vel);
+}
+
+function landOn(m, p) {
+  m.state = 'walk';
+  m.planet = p;
+  m.dir.copy(m.pos).sub(p.center).normalize();
+  // 速度の接線成分を進行方向として引き継ぐ
+  TMP_A.copy(m.vel).addScaledVector(m.dir, -m.vel.dot(m.dir));
+  if (TMP_A.lengthSq() > 1) m.heading.copy(TMP_A).normalize();
+  else m.heading.copy(anyTangent(m.dir));
+  m.vel.set(0, 0, 0);
+  m.jumpCooldown = 0.4;
+  burst(m.pos, 0xffffff, 8, 120);
+  if (m === player) sndLand();
+}
+
+// 目標地点に向かって heading を回す（dir 周りの回転）
+function steerToward(m, target, dt) {
+  TMP_B.copy(target).sub(m.pos);
+  TMP_B.addScaledVector(m.dir, -TMP_B.dot(m.dir)); // 接平面へ射影
+  const len = TMP_B.length();
+  if (len < 1) return 0;
+  TMP_B.multiplyScalar(1 / len);
+  const cos = clamp(m.heading.dot(TMP_B), -1, 1);
+  let ang = Math.acos(cos);
+  TMP_C.crossVectors(m.heading, TMP_B);
+  const sign = TMP_C.dot(m.dir) >= 0 ? 1 : -1;
+  const maxTurn = 3.4 * dt;
+  ang = Math.min(ang, maxTurn);
+  Q_TMP.setFromAxisAngle(m.dir, sign * ang);
+  m.heading.applyQuaternion(Q_TMP);
+  // 直交性の維持
+  m.heading.addScaledVector(m.dir, -m.heading.dot(m.dir)).normalize();
+  return len; // 目標までの距離（接平面上）
+}
+
+// 球面に沿って前進（dir と heading を大円に沿って回す）
+function advanceOnSphere(m, dist) {
+  const p = m.planet;
+  const R = Math.max(p.r + m.r * SINK, 1);
+  const th = dist / R;
+  const cos = Math.cos(th), sin = Math.sin(th);
+  TMP_A.copy(m.dir);
+  m.dir.multiplyScalar(cos).addScaledVector(m.heading, sin).normalize();
+  m.heading.multiplyScalar(cos).addScaledVector(TMP_A, -sin);
+  m.heading.addScaledVector(m.dir, -m.heading.dot(m.dir)).normalize();
+  m.pos.copy(p.center).addScaledVector(m.dir, R);
+}
+
+function drainPlanet(m, p, dt) {
+  const drain = (26 + p.r * 0.35) * dt;
+  const before = massOf(p.r);
+  p.r = Math.max(0, p.r - drain);
+  grow(m, (before - massOf(p.r)) * 0.4);
+  if (Math.random() < 0.4) {
+    TMP_A.copy(randomDir3()).multiplyScalar(p.r).add(p.center);
+    burst(TMP_A, hslToHex(p.hue, 55, 55), 1, 200);
+  }
+  if (p.r < 14) {
+    p.dead = true;
+    grow(m, massOf(p.r) * 0.4);
+    addStuck(m, '🪐', clamp(m.r * 0.2, 8, 40));
+    m.eaten++;
+    burst(p.center, hslToHex(p.hue, 55, 55), 22, 260);
+    if (m === player) sndEatBig();
+    // この星の上にいた者は宇宙へ放り出される
+    for (const o of movers) {
+      if (!o.dead && o.planet === p) {
+        toFly(o, TMP_B.copy(o.dir).multiplyScalar(maxSpeedFor(o.r) * 0.8));
+      }
+    }
+    // 表面の小物は浮遊デブリになる
+    for (const deb of debris) {
+      if (deb.planet === p) deb.planet = null;
+    }
+  }
 }
 
 function updateMover(m, dt) {
   if (m.dead) return;
   m.protect = Math.max(0, m.protect - dt);
+  m.jumpCooldown = Math.max(0, m.jumpCooldown - dt);
 
-  // --- 移動入力 ---
-  const dx = m.targetX - m.x, dy = m.targetY - m.y;
-  const d = hypot(dx, dy);
   let maxV = maxSpeedFor(m.r);
   const boosting = m.boost && m.r > PLAYER_START_R * 0.9;
   if (boosting) {
     maxV *= 1.75;
     const loss = massOf(m.r) * 0.10 * dt;
     m.r = radiusFromMass(Math.max(massOf(PLAYER_START_R * 0.8), massOf(m.r) - loss));
-    if (Math.random() < 0.4) {
-      const back = Math.atan2(m.vy, m.vx) + Math.PI + rand(-0.4, 0.4);
-      burst(m.x + Math.cos(back) * m.r, m.y + Math.sin(back) * m.r, m.color, 1, 120);
+    if (Math.random() < 0.35) {
+      TMP_A.copy(m.pos).addScaledVector(m.state === 'walk' ? m.heading : TMP_B.copy(m.vel).normalize(), -m.r);
+      burst(TMP_A, m.color, 1, 100);
     }
   }
-  if (d > 4) {
-    const wantVX = dx / d * maxV, wantVY = dy / d * maxV;
-    const t = Math.min(1, dt * 3.2);
-    m.vx += (wantVX - m.vx) * t;
-    m.vy += (wantVY - m.vy) * t;
-  } else {
-    m.vx *= Math.pow(0.2, dt);
-    m.vy *= Math.pow(0.2, dt);
-  }
 
-  // --- 惑星の引力・着地・惑星の吸収 ---
-  for (const p of planets) {
-    if (p.dead) continue;
-    const px = p.x - m.x, py = p.y - m.y;
-    const pd = Math.max(hypot(px, py), 1);
-
-    if (m.r > p.r * 1.02) {
-      // 自分の方が大きい → 星ごと飲み込む
-      if (pd < m.r + p.r * 0.7) {
-        const drain = (26 + p.r * 0.35) * dt;
-        const before = massOf(p.r);
-        p.r = Math.max(0, p.r - drain);
-        grow(m, (before - massOf(p.r)) * 0.4);
-        if (Math.random() < 0.5) {
-          const a = rand(0, TAU);
-          burst(p.x + Math.cos(a) * p.r, p.y + Math.sin(a) * p.r, hslToHex(p.hue, 55, 55), 1, 200);
-        }
-        if (p.r < 14) {
-          p.dead = true;
-          grow(m, massOf(p.r) * 0.4);
-          addStuck(m, '🪐', clamp(m.r * 0.2, 8, 40));
-          m.eaten++;
-          burst(p.x, p.y, hslToHex(p.hue, 55, 55), 20, 260);
-          if (m === player) sndEatBig();
-        }
-      }
+  if (m.state === 'walk') {
+    const p = m.planet;
+    if (!p || p.dead) {
+      toFly(m, TMP_A.copy(m.dir).multiplyScalar(maxV * 0.5));
     } else {
-      // 相手の方が大きい → 万有引力
-      const influence = p.r * 7;
-      if (pd < influence) {
-        const a = GRAV_K * (p.r * p.r) / (pd * pd);
-        const acc = Math.min(a, 300);
-        m.vx += px / pd * acc * dt;
-        m.vy += py / pd * acc * dt;
+      // 操舵と前進
+      let speedScale = 1;
+      if (m.hasTarget) {
+        const distToTarget = steerToward(m, m.aiTarget, dt);
+        speedScale = clamp(distToTarget / (m.r * 2.5), 0, 1);
+      } else {
+        speedScale = 0;
       }
-      // 着地（表面より内側には入れない）
-      const surface = p.r + m.r * 0.35;
-      if (pd < surface) {
-        const nx = px / pd, ny = py / pd;
-        m.x = p.x - nx * surface;
-        m.y = p.y - ny * surface;
-        const vn = m.vx * nx + m.vy * ny;
-        if (vn > 0) { m.vx -= nx * vn; m.vy -= ny * vn; }
-        m.vx *= Math.pow(0.5, dt);
-        m.vy *= Math.pow(0.5, dt);
+      if (speedScale > 0.02) advanceOnSphere(m, maxV * speedScale * dt);
+      else m.pos.copy(p.center).addScaledVector(m.dir, p.r + m.r * SINK);
+
+      // 足元の星を飲み込む
+      if (m.r > p.r * 1.02) drainPlanet(m, p, dt);
+    }
+  } else {
+    // --- 飛行：万有引力 ---
+    for (const p of planets) {
+      if (p.dead) continue;
+      TMP_A.copy(p.center).sub(m.pos);
+      const d = Math.max(TMP_A.length(), 1);
+      if (p.r > m.r * 1.02) {
+        // ゲーム的な万有引力：減衰を緩めて（1/d^1.5）遠くからでも捕まるように
+        if (d < p.r * 12) {
+          const acc = Math.min(GRAV_K * (p.r * p.r) / Math.pow(d, 1.5), 450);
+          m.vel.addScaledVector(TMP_A.multiplyScalar(1 / d), acc * dt);
+        }
+        // 着地
+        if (d < p.r + m.r * SINK) {
+          landOn(m, p);
+          break;
+        }
+      } else {
+        // 小さい星は接触で飲み込む
+        if (d < m.r + p.r * 0.7) drainPlanet(m, p, dt);
       }
+    }
+
+    if (m.state === 'fly') {
+      // 空中制御：目標方向へ少し曲げられる
+      if (m.hasTarget) {
+        TMP_A.copy(m.aiTarget).sub(m.pos);
+        const l = TMP_A.length();
+        if (l > 1) m.vel.addScaledVector(TMP_A.multiplyScalar(1 / l), maxV * 1.6 * dt);
+      }
+      const vmax = maxV * 3.2 + 200;
+      if (m.vel.length() > vmax) m.vel.setLength(vmax);
+      m.pos.addScaledVector(m.vel, dt);
+
+      // 世界の外に出ない
+      const P = m.pos;
+      if (P.x < 0 || P.x > WORLD.w) { m.vel.x *= -0.5; P.x = clamp(P.x, 0, WORLD.w); }
+      if (P.z < 0 || P.z > WORLD.h) { m.vel.z *= -0.5; P.z = clamp(P.z, 0, WORLD.h); }
+      if (P.y < -WORLD.ySpan || P.y > WORLD.ySpan) { m.vel.y *= -0.5; P.y = clamp(P.y, -WORLD.ySpan, WORLD.ySpan); }
     }
   }
 
-  // --- 位置更新 ---
-  m.x += m.vx * dt;
-  m.y += m.vy * dt;
-
-  const margin = m.r;
-  if (m.x < margin) { m.x = margin; m.vx = Math.abs(m.vx) * 0.5; }
-  if (m.x > WORLD.w - margin) { m.x = WORLD.w - margin; m.vx = -Math.abs(m.vx) * 0.5; }
-  if (m.y < margin) { m.y = margin; m.vy = Math.abs(m.vy) * 0.5; }
-  if (m.y > WORLD.h - margin) { m.y = WORLD.h - margin; m.vy = -Math.abs(m.vy) * 0.5; }
-
-  // --- 小物の吸収（近くのものは磁石のように吸い寄せる） ---
-  const reach = m.r + 6;
+  // --- 小物の吸収（磁石つき） ---
+  const reach = m.r + 8;
   const pullRange = m.r * 2.2 + 30;
   for (const deb of debris) {
     if (deb.dead) continue;
     if (m.r <= deb.r * 1.1) continue;
-    const ddx = deb.x - m.x, ddy = deb.y - m.y;
-    if (Math.abs(ddx) > pullRange || Math.abs(ddy) > pullRange) continue;
-    const dd = ddx * ddx + ddy * ddy;
+    const dp = deb.pos;
+    if (Math.abs(dp.x - m.pos.x) > pullRange || Math.abs(dp.z - m.pos.z) > pullRange || Math.abs(dp.y - m.pos.y) > pullRange) continue;
+    const dd = dp.distanceToSquared(m.pos);
     if (dd < reach * reach) {
       deb.dead = true;
       grow(m, massOf(deb.r) * 0.9);
       addStuck(m, deb.emoji, deb.r);
       m.eaten++;
-      burst(deb.x, deb.y, 0xffe9a8, 3, 120);
+      burst(dp, 0xffe9a8, 3, 120);
       if (m === player) sndPop(deb.r);
     } else if (dd < pullRange * pullRange) {
       const dl = Math.sqrt(dd);
       const pull = 340 * (1 - dl / pullRange) * dt;
-      deb.x -= ddx / dl * pull;
-      deb.y -= ddy / dl * pull;
+      TMP_A.copy(m.pos).sub(dp).multiplyScalar(pull / dl);
+      dp.add(TMP_A);
+      if (deb.planet) deb.dir.copy(dp).sub(deb.planet.center).normalize();
     }
   }
 }
@@ -603,31 +670,36 @@ function updateMover(m, dt) {
 function updateBotAI(m, now) {
   if (now < m.ai.decideAt) return;
   m.ai.decideAt = now + rand(0.15, 0.35);
+  m.boost = false;
+  m.hasTarget = false;
 
   // 1) 脅威から逃げる
   let threat = null, threatD = Infinity;
   for (const o of movers) {
     if (o === m || o.dead || o.protect > 0) continue;
     if (o.r > m.r * EAT_RATIO) {
-      const d = hypot(o.x - m.x, o.y - m.y) - o.r;
+      const d = o.pos.distanceTo(m.pos) - o.r;
       if (d < 520 && d < threatD) { threat = o; threatD = d; }
     }
   }
   if (threat) {
-    const a = Math.atan2(m.y - threat.y, m.x - threat.x) + rand(-0.5, 0.5);
-    m.targetX = clamp(m.x + Math.cos(a) * 800, 100, WORLD.w - 100);
-    m.targetY = clamp(m.y + Math.sin(a) * 800, 100, WORLD.h - 100);
+    TMP_A.copy(m.pos).sub(threat.pos).normalize();
+    m.aiTarget.copy(m.pos).addScaledVector(TMP_A, 600);
+    m.hasTarget = true;
     m.boost = threatD < 260 && m.r > 20;
+    // 追い詰められたらジャンプで逃げる
+    if (m.state === 'walk' && threatD < 150 && m.jumpCooldown <= 0 && Math.random() < 0.3) {
+      botJump(m, null);
+    }
     return;
   }
-  m.boost = false;
 
-  // 2) 食べられる相手（Bot/プレイヤー）を狙う
+  // 2) 食べられる相手を狙う
   let prey = null, preyScore = 0;
   for (const o of movers) {
     if (o === m || o.dead || o.protect > 0) continue;
     if (m.r > o.r * EAT_RATIO) {
-      const d = hypot(o.x - m.x, o.y - m.y);
+      const d = o.pos.distanceTo(m.pos);
       if (d < 900) {
         const score = massOf(o.r) / (d + 100);
         if (score > preyScore) { prey = o; preyScore = score; }
@@ -635,54 +707,77 @@ function updateBotAI(m, now) {
     }
   }
   if (prey) {
-    m.targetX = prey.x;
-    m.targetY = prey.y;
+    m.aiTarget.copy(prey.pos);
+    m.hasTarget = true;
     m.boost = m.r > 40 && Math.random() < 0.3;
     return;
   }
 
-  // 3) 飲み込める惑星に向かう
-  let targetPlanet = null, tpd = Infinity;
-  for (const p of planets) {
-    if (p.dead) continue;
-    if (m.r > p.r * 1.05) {
-      const d = hypot(p.x - m.x, p.y - m.y);
-      if (d < 3000 && d < tpd) { targetPlanet = p; tpd = d; }
+  // 3) 飲み込める惑星に向かう（大きくなったら星を狩る）
+  if (m.state === 'fly' || (m.planet && m.r > m.planet.r * 1.02)) {
+    let tp = null, tpd = Infinity;
+    for (const p of planets) {
+      if (p.dead) continue;
+      const d = p.center.distanceTo(m.pos);
+      if (m.r > p.r * 1.05 && d < 4000 && d < tpd) { tp = p; tpd = d; }
+    }
+    if (tp) {
+      m.aiTarget.copy(tp.center);
+      m.hasTarget = true;
+      return;
     }
   }
-  if (targetPlanet) {
-    m.targetX = targetPlanet.x;
-    m.targetY = targetPlanet.y;
-    return;
-  }
 
-  // 4) 近くの小物を拾う
+  // 4) 同じ星の上（または近く）の小物を拾う
   let best = null, bestScore = 0;
   for (let i = 0; i < debris.length; i += 2) {
     const deb = debris[i];
     if (deb.dead || m.r <= deb.r * 1.1) continue;
-    const d = hypot(deb.x - m.x, deb.y - m.y);
-    if (d < 1100) {
+    if (m.state === 'walk' && deb.planet !== m.planet) continue;
+    const d = deb.pos.distanceTo(m.pos);
+    if (d < 1400) {
       const score = massOf(deb.r) / (d + 60);
       if (score > bestScore) { best = deb; bestScore = score; }
     }
   }
   if (best) {
-    m.targetX = best.x;
-    m.targetY = best.y;
+    m.aiTarget.copy(best.pos);
+    m.hasTarget = true;
     return;
   }
 
-  // 5) ぶらぶら
-  if (hypot(m.ai.wanderX - m.x, m.ai.wanderY - m.y) < 200) {
-    m.ai.wanderX = rand(400, WORLD.w - 400);
-    m.ai.wanderY = rand(400, WORLD.h - 400);
+  // 5) たまに別の星へ移住ジャンプ
+  if (m.state === 'walk' && now > m.ai.migrateAt) {
+    m.ai.migrateAt = now + rand(20, 45);
+    const others = planets.filter(p => !p.dead && p !== m.planet && p.r > m.r * 1.2);
+    if (others.length && m.jumpCooldown <= 0) {
+      botJump(m, pick(others));
+      return;
+    }
   }
-  m.targetX = m.ai.wanderX;
-  m.targetY = m.ai.wanderY;
+
+  // 6) ぶらぶら歩く
+  TMP_A.copy(m.heading).applyAxisAngle(m.dir, rand(-1, 1));
+  m.aiTarget.copy(m.pos).addScaledVector(TMP_A, 300);
+  m.hasTarget = true;
 }
 
-// ---------- プレイヤー同士の捕食 ----------
+function botJump(m, targetPlanet) {
+  if (m.state !== 'walk') return;
+  let d;
+  if (targetPlanet) {
+    d = TMP_A.copy(targetPlanet.center).sub(m.pos).normalize().add(TMP_B.copy(m.dir).multiplyScalar(0.5)).normalize();
+    m.aiTarget.copy(targetPlanet.center);
+    m.hasTarget = true;
+  } else {
+    d = TMP_A.copy(m.dir).add(TMP_B.copy(m.heading).multiplyScalar(0.8)).normalize();
+  }
+  const speed = maxSpeedFor(m.r) * 2.8 + 300;
+  toFly(m, V().copy(d).multiplyScalar(speed));
+  m.jumpCooldown = 1;
+}
+
+// ---------- 捕食 ----------
 function resolveEating() {
   for (let i = 0; i < movers.length; i++) {
     const a = movers[i];
@@ -694,14 +789,14 @@ function resolveEating() {
       const small = big === a ? b : a;
       if (big.r <= small.r * EAT_RATIO) continue;
       if (small.protect > 0) continue;
-      const d = hypot(a.x - b.x, a.y - b.y);
+      const d = a.pos.distanceTo(b.pos);
       if (d < big.r - small.r * 0.25) {
         small.dead = true;
         grow(big, massOf(small.r) * 0.82);
         big.eaten++;
         for (const s of small.stuck.slice(-6)) addStuck(big, s.emoji, s.size / 1.7);
         addStuck(big, '💫', clamp(small.r * 0.3, 6, 30));
-        burst(small.x, small.y, small.color, 20, 300);
+        burst(small.pos, small.color, 20, 300);
         if (big === player) sndEatBig();
         if (small === player) onPlayerDeath(big);
         if (small.bot) setTimeout(() => spawnBot(), rand(2000, 5000));
@@ -721,11 +816,11 @@ function maintainWorld(dt) {
   movers = movers.filter(m => !m.dead);
   planets = planets.filter(p => !p.dead);
 
-  const missing = FREE_DEBRIS_TARGET + PLANET_COUNT * 15 - debris.length;
+  const target = FREE_DEBRIS_TARGET + planets.length * 40;
+  const missing = target - debris.length;
   for (let i = 0; i < Math.min(missing, 12); i++) {
-    if (planets.length && Math.random() < 0.55) {
-      const p = pick(planets);
-      spawnDebrisOnPlanet(p, Math.random() < 0.3 ? 1 : 0);
+    if (planets.length && Math.random() < 0.7) {
+      spawnDebrisOnPlanet(pick(planets), Math.random() < 0.3 ? 1 : 0);
     } else {
       spawnFreeDebris();
     }
@@ -736,7 +831,7 @@ function maintainWorld(dt) {
     for (const m of movers) biggest = Math.max(biggest, m.r);
     const r = clamp(biggest * rand(1.15, 1.5), 180, 900);
     const spot = findPlanetSpot(r);
-    spawnPlanet(r, spot.x, spot.y);
+    spawnPlanet(r, spot.x, spot.z);
   }
 
   const botCount = movers.filter(m => m.bot).length;
@@ -765,11 +860,7 @@ function formatTime(t) {
 }
 
 // ---------- 3D オブジェクトの生成・同期 ----------
-const disposables = []; // {ent, obj} スイープ用
-
-function detachSprite(spr) {
-  if (spr.parent) spr.parent.remove(spr);
-}
+const disposables = [];
 
 function obj3dForPlanet(p) {
   const group = new THREE.Group();
@@ -789,8 +880,6 @@ function obj3dForPlanet(p) {
     group.add(ring);
     cleanup.push(ringGeo, ringMat);
   }
-  group.userData.mesh = mesh;
-  group.userData.spinSpeed = rand(0.02, 0.1);
   group.userData.cleanup = cleanup;
   scene.add(group);
   disposables.push({ ent: p, obj: group });
@@ -827,7 +916,6 @@ function obj3dForMover(m) {
   return group;
 }
 
-const Q_TMP = new THREE.Quaternion();
 const AXIS_TMP = new THREE.Vector3();
 
 function applyStage(m, obj) {
@@ -855,8 +943,7 @@ function applyStage(m, obj) {
       u.disk.rotation.x = -Math.PI / 2 + 0.35;
       obj.add(u.disk);
     }
-    // ブラックホール化したら表面の物は飲み込まれる
-    for (const s of m.stuck) if (s._spr) detachSprite(s._spr);
+    for (const s of m.stuck) if (s._spr && s._spr.parent) s._spr.parent.remove(s._spr);
     m.stuck.length = 0;
   } else {
     u.mat.color.set(m.color);
@@ -866,7 +953,6 @@ function applyStage(m, obj) {
 }
 
 function syncScene(dt) {
-  // 死んだエンティティの 3D オブジェクトを掃除（固有リソースは解放）
   for (let i = disposables.length - 1; i >= 0; i--) {
     const d = disposables[i];
     if (d.ent.dead) {
@@ -882,15 +968,19 @@ function syncScene(dt) {
   for (const p of planets) {
     if (p.dead) continue;
     if (!p._obj) p._obj = obj3dForPlanet(p);
-    p._obj.position.set(p.x, 0, p.y);
+    p._obj.position.copy(p.center);
     p._obj.scale.setScalar(Math.max(p.r, 0.01));
-    p._obj.userData.mesh.rotation.y += p._obj.userData.spinSpeed * dt;
   }
 
   for (const deb of debris) {
     if (deb.dead) continue;
+    if (deb.planet && !deb.planet.dead) {
+      deb.pos.copy(deb.planet.center).addScaledVector(deb.dir, deb.planet.r + deb.r * 0.6);
+    } else if (deb.planet) {
+      deb.planet = null;
+    }
     if (!deb._obj) deb._obj = obj3dForDebris(deb);
-    deb._obj.position.set(deb.x, deb.r * 0.4, deb.y);
+    deb._obj.position.copy(deb.pos);
   }
 
   for (const m of movers) {
@@ -898,20 +988,25 @@ function syncScene(dt) {
     if (!m._obj) m._obj = obj3dForMover(m);
     const obj = m._obj;
     const u = obj.userData;
-    obj.position.set(m.x, 0, m.y);
+    obj.position.copy(m.pos);
     u.ball.scale.setScalar(m.r);
     applyStage(m, obj);
 
-    // 転がり：速度に垂直な軸で回転
-    const speed = hypot(m.vx, m.vy);
-    if (speed > 1) {
-      AXIS_TMP.set(m.vy, 0, -m.vx).normalize();
+    // 転がり：進行方向に垂直な軸で回転
+    let speed = 0;
+    if (m.state === 'walk') {
+      speed = maxSpeedFor(m.r);
+      AXIS_TMP.crossVectors(m.dir, m.heading).normalize();
+    } else {
+      speed = m.vel.length();
+      if (speed > 1) AXIS_TMP.crossVectors(TMP_A.set(0, 1, 0), TMP_B.copy(m.vel).normalize()).normalize();
+    }
+    if (speed > 1 && AXIS_TMP.lengthSq() > 0.5) {
       Q_TMP.setFromAxisAngle(AXIS_TMP, (speed * dt) / Math.max(m.r, 8));
       u.ball.quaternion.premultiply(Q_TMP);
     }
     u.stuckRoot.quaternion.copy(u.ball.quaternion);
 
-    // くっついた小物（塊魂スタイル）
     for (const s of m.stuck) {
       if (!s._spr) {
         s._spr = new THREE.Sprite(emojiMaterial(s.emoji));
@@ -923,36 +1018,31 @@ function syncScene(dt) {
       s._spr.scale.set(sz, sz, 1);
     }
 
-    // 名前ラベル
     const lh = clamp(m.r * 0.45, 14, 90);
-    u.label.position.set(0, m.r + lh, 0);
+    // ラベルは「上」方向（歩行中は地面の法線方向）に出す
+    if (m.state === 'walk') TMP_A.copy(m.dir);
+    else TMP_A.set(0, 1, 0);
+    u.label.position.copy(TMP_A).multiplyScalar(m.r + lh);
     u.label.scale.set(lh * u.label.userData.aspect, lh, 1);
 
-    // 恒星・ブラックホールのグロー
     if (u.glow.visible) {
       const gs = m.r * (m.stage === 'ブラックホール' ? 3.2 : 4.5);
       u.glow.scale.set(gs, gs, 1);
     }
     if (u.disk) u.disk.rotation.z += dt * 1.5;
 
-    // 無敵時間の点滅
     obj.visible = !(m.protect > 0 && Math.sin(simNow * 12) > 0.3);
   }
 
-  // パーティクル
   for (const p of particles) {
     p.age += dt;
-    p.x += p.vx * dt;
-    p.y += p.vy * dt;
-    p.h += p.vh * dt;
-    p.vx *= Math.pow(0.1, dt);
-    p.vy *= Math.pow(0.1, dt);
+    p.pos.addScaledVector(p.vel, dt);
+    p.vel.multiplyScalar(Math.pow(0.1, dt));
     if (!p._spr) {
-      // opacity を個別に変えるためマテリアルは clone する（テクスチャは共有）
       p._spr = new THREE.Sprite(glowMaterial(p.color).clone());
       scene.add(p._spr);
     }
-    p._spr.position.set(p.x, p.h, p.y);
+    p._spr.position.copy(p.pos);
     p._spr.scale.set(p.size, p.size, 1);
     p._spr.material.opacity = Math.max(0, 1 - p.age / p.life);
   }
@@ -968,9 +1058,69 @@ function syncScene(dt) {
   });
 }
 
+// ---------- カメラ（地表歩行ビュー） ----------
+const camState = {
+  pos: new THREE.Vector3(WORLD.w / 2, 1200, WORLD.h / 2 + 800),
+  up: new THREE.Vector3(0, 1, 0),
+  look: new THREE.Vector3(WORLD.w / 2, 0, WORLD.h / 2),
+};
+
+function nearestBigPlanet(m) {
+  let best = null, bd = Infinity;
+  for (const p of planets) {
+    if (p.dead || p.r <= m.r) continue;
+    const d = p.center.distanceTo(m.pos) - p.r;
+    if (d < bd) { bd = d; best = p; }
+  }
+  return bd < 2500 ? best : null;
+}
+
+function updateCamera(focus, dt) {
+  const upT = TMP_C, backT = TMP_D;
+  if (focus.state === 'walk' && focus.planet) {
+    upT.copy(focus.dir);
+    backT.copy(focus.heading).negate();
+  } else {
+    const p = nearestBigPlanet(focus);
+    if (p) upT.copy(focus.pos).sub(p.center).normalize();
+    else upT.copy(camState.up);
+    if (focus.vel.lengthSq() > 400) backT.copy(focus.vel).normalize().negate();
+    else backT.copy(camState.pos).sub(focus.pos).normalize();
+  }
+  backT.addScaledVector(upT, -backT.dot(upT));
+  if (backT.lengthSq() < 0.01) backT.copy(anyTangent(upT));
+  backT.normalize();
+
+  const hh = focus.r * 2.6 + 34;
+  const dd = focus.r * 5.2 + 130;
+  TMP_E.copy(focus.pos).addScaledVector(upT, hh).addScaledVector(backT, dd);
+
+  const t = Math.min(1, dt * 3);
+  camState.pos.lerp(TMP_E, t);
+  camState.up.lerp(upT, t).normalize();
+
+  // カメラが惑星にめり込まないように
+  for (const p of planets) {
+    if (p.dead) continue;
+    const d = camState.pos.distanceTo(p.center);
+    const min = p.r + 20;
+    if (d < min) {
+      camState.pos.sub(p.center).setLength(min).add(p.center);
+    }
+  }
+
+  // 少し先を見る
+  TMP_E.copy(focus.pos).addScaledVector(upT, focus.r * 0.6);
+  if (focus.state === 'walk') TMP_E.addScaledVector(focus.heading, focus.r * 1.5);
+  camState.look.lerp(TMP_E, Math.min(1, dt * 5));
+
+  cam3.up.copy(camState.up);
+  cam3.position.copy(camState.pos);
+  cam3.lookAt(camState.look);
+}
+
 // ---------- メインループ ----------
 let lastT = performance.now();
-let simNow = 0;
 
 function frame(t) {
   requestAnimationFrame(frame);
@@ -984,12 +1134,44 @@ function frame(t) {
 }
 
 function update(dt) {
+  // --- プレイヤー入力 ---
   if (gameState === 'playing' && player) {
     playTime += dt;
-    const w = screenToWorld(pointer.x, pointer.y);
-    player.targetX = clamp(w.x, 0, WORLD.w);
-    player.targetY = clamp(w.y, 0, WORLD.h);
     player.boost = (!isTouch && pointer.down) || keyBoost || btnBoost;
+
+    const ray = pointerRay();
+    if (player.state === 'walk' && player.planet) {
+      const p = player.planet;
+      const R = p.r + player.r * SINK;
+      const t = raySphere(ray.origin, ray.direction, p.center, R);
+      if (t > 0) {
+        // 地面クリック → その地点へ歩く
+        player.aiTarget.copy(ray.origin).addScaledVector(ray.direction, t);
+        player.hasTarget = true;
+        jumpRequested = false;
+      } else {
+        // 空に向かっている → 押した瞬間ならジャンプ
+        player.aiTarget.copy(ray.origin).addScaledVector(ray.direction, camState.pos.distanceTo(player.pos) + 600);
+        player.hasTarget = true;
+        if (jumpRequested && player.jumpCooldown <= 0) {
+          const speed = maxSpeedFor(player.r) * 2.8 + 300;
+          const loss = massOf(player.r) * 0.04;
+          player.r = radiusFromMass(Math.max(massOf(PLAYER_START_R * 0.8), massOf(player.r) - loss));
+          toFly(player, V().copy(ray.direction).multiplyScalar(speed));
+          player.jumpCooldown = 1;
+          sndJump();
+          burst(player.pos, 0xaaddff, 10, 200);
+        }
+        jumpRequested = false;
+      }
+    } else {
+      // 飛行中：ポインタの方向へ空中制御
+      player.aiTarget.copy(ray.origin).addScaledVector(ray.direction, camState.pos.distanceTo(player.pos) + 600);
+      player.hasTarget = true;
+      jumpRequested = false;
+    }
+  } else {
+    jumpRequested = false;
   }
 
   for (const m of movers) {
@@ -999,19 +1181,11 @@ function update(dt) {
   resolveEating();
   maintainWorld(dt);
 
-  // カメラ：プレイヤー（いなければ最大の Bot）を後上方から追う
   let focus = player;
   if (!focus) {
     for (const m of movers) if (!m.dead && (!focus || m.r > focus.r)) focus = m;
   }
-  if (focus) {
-    const targetDist = clamp(focus.r * 5.5 + 150, 200, 5200);
-    camFollow.dist = lerp(camFollow.dist, targetDist, Math.min(1, dt * 2));
-    camFollow.x = lerp(camFollow.x, focus.x, Math.min(1, dt * 4));
-    camFollow.y = lerp(camFollow.y, focus.y, Math.min(1, dt * 4));
-  }
-  cam3.position.set(camFollow.x, camFollow.dist * 0.9, camFollow.y + camFollow.dist * 0.72);
-  cam3.lookAt(camFollow.x, 0, camFollow.y);
+  if (focus) updateCamera(focus, dt);
 
   updateHud(dt);
 }
@@ -1052,7 +1226,7 @@ function announce(text) {
   announceTimer = setTimeout(() => el.classList.add('hidden'), 4000);
 }
 
-// ---------- ミニマップ（2D オーバーレイ） ----------
+// ---------- ミニマップ ----------
 const minimapCanvas = document.getElementById('minimap');
 const mmW = 180, mmH = Math.round(mmW * WORLD.h / WORLD.w);
 minimapCanvas.width = mmW * 2;
@@ -1077,20 +1251,20 @@ function drawMinimap() {
     if (p.dead) continue;
     g.fillStyle = `hsla(${p.hue}, 55%, 55%, 0.85)`;
     g.beginPath();
-    g.arc(p.x * sx, p.y * sy, Math.max(2, p.r * sx), 0, TAU);
+    g.arc(p.center.x * sx, p.center.z * sy, Math.max(2, p.r * sx), 0, TAU);
     g.fill();
   }
   for (const m of movers) {
     if (m.dead) continue;
     g.fillStyle = m === player ? '#ffffff' : '#' + m.color.toString(16).padStart(6, '0');
     g.beginPath();
-    g.arc(m.x * sx, m.y * sy, m === player ? 3 : Math.max(1.5, m.r * sx), 0, TAU);
+    g.arc(m.pos.x * sx, m.pos.z * sy, m === player ? 3 : Math.max(1.5, m.r * sx), 0, TAU);
     g.fill();
   }
   if (player) {
     g.strokeStyle = '#ffffff';
     g.beginPath();
-    g.arc(player.x * sx, player.y * sy, 5.5, 0, TAU);
+    g.arc(player.pos.x * sx, player.pos.z * sy, 5.5, 0, TAU);
     g.stroke();
   }
 }
@@ -1102,21 +1276,22 @@ function startGame() {
   const name = nameInput.value.trim() || '名無しの星';
   try { localStorage.setItem('planetio_name', name); } catch (e) { /* private mode */ }
 
-  const pos = spawnPointNearSmallPlanet(PLAYER_START_R);
-  player = createMover({ x: pos.x, y: pos.y, r: PLAYER_START_R, name, color: 0x6ec6ff });
+  if (pointer.x === 0 && pointer.y === 0) { pointer.x = viewW / 2; pointer.y = viewH / 2; }
+  const p = smallPlanetForSpawn(PLAYER_START_R);
+  player = createMover({ planet: p, r: PLAYER_START_R, name, color: 0x6ec6ff });
   player.protect = 4;
   playTime = 0;
   apexAnnounced = false;
-  camFollow.x = player.x;
-  camFollow.y = player.y;
-  camFollow.dist = 400;
+  camState.pos.copy(player.pos).addScaledVector(player.dir, 300);
+  camState.up.copy(player.dir);
+  camState.look.copy(player.pos);
 
   gameState = 'playing';
   document.getElementById('menu').classList.add('hidden');
   document.getElementById('dead').classList.add('hidden');
   document.getElementById('hud').classList.remove('hidden');
   if (isTouch) boostBtn.classList.remove('hidden');
-  announce('✨ 小物を吸収して大きくなろう！');
+  announce('✨ 地面をクリックで歩く ／ 空をクリックでジャンプ！');
 }
 
 document.getElementById('playBtn').addEventListener('click', startGame);
