@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>PLANET.io - 惑星吸収ゲーム</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<canvas id="game"></canvas>
+
+<!-- HUD -->
+<div id="hud" class="hidden">
+  <div id="stats">
+    <div id="stageLabel">いん石</div>
+    <div id="sizeLabel">サイズ 0</div>
+  </div>
+  <div id="leaderboard">
+    <div class="lb-title">🏆 ランキング</div>
+    <ol id="lbList"></ol>
+  </div>
+  <div id="hint">マウスで移動 / クリック長押し・Spaceでブースト（質量を消費） / M でミュート</div>
+</div>
+
+<!-- タッチ用ブーストボタン -->
+<div id="boostBtn" class="hidden">🚀</div>
+
+<!-- スタート画面 -->
+<div id="menu" class="overlay">
+  <div class="panel">
+    <h1>PLANET<span class="accent">.io</span></h1>
+    <p class="tagline">ちっぽけな隕石から始めて、なんでも吸収。<br>
+    小物を集めて大きくなり、いつかは自分がいた星さえ飲み込め。</p>
+    <input id="nameInput" type="text" maxlength="12" placeholder="あなたの星の名前">
+    <button id="playBtn">🌍 プレイ</button>
+    <div class="howto">
+      <div>🖱️ マウスの方向に移動 ／ 🚀 クリック長押しでブースト</div>
+      <div>✨ 自分より小さいものは何でも吸収できる</div>
+      <div>🪐 大きな星の引力に捕まると着地。星の上の小物を集めよう</div>
+      <div>⚠️ 自分より大きな星（Bot）には食べられる！</div>
+    </div>
+  </div>
+</div>
+
+<!-- ゲームオーバー画面 -->
+<div id="dead" class="overlay hidden">
+  <div class="panel">
+    <h1>吸収された…</h1>
+    <div id="deadStats"></div>
+    <button id="retryBtn">🔁 もう一度</button>
+  </div>
+</div>
+
+<script src="game.js"></script>
+</body>
+</html>
