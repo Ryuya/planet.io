@@ -31,7 +31,7 @@ const WALL_MIN_R = 20;         // 壁を使える最小サイズ
 const HOOK_CD = 6;             // グラップラーのクールタイム（秒）
 const LAND_RATIO = 0.35;       // 自分の何倍以上の星に着地できるか
 const GRAV_K = 150;            // 惑星表面での引力加速度
-const EAT_RATIO = 1.12;
+const EAT_RATIO = 1.0;         // 少しでも大きければ吸収できる（膠着防止）
 const PLAYER_START_R = 12;
 const BLACKHOLE_R = 700;
 const MAX_STUCK = 40;
@@ -658,8 +658,8 @@ function updateMover(m, dt) {
       if (speedScale > 0.02) advanceOnSphere(m, maxV * speedScale * dt);
       else m.pos.copy(p.center).addScaledVector(m.dir, p.r + m.r * SINK);
 
-      // 足元の星を飲み込む
-      if (m.r > p.r * 1.02) drainPlanet(m, p, dt);
+      // 足元の星を飲み込む（少しでも大きければ）
+      if (m.r > p.r) drainPlanet(m, p, dt);
     }
   } else {
     // --- 飛行：万有引力 ---
@@ -676,7 +676,7 @@ function updateMover(m, dt) {
       TMP_A.copy(p.center).sub(m.pos);
       const d = Math.max(TMP_A.length(), 1);
       if (d - p.r < nearestAnyD) { nearestAnyD = d - p.r; nearestAnyP = p; }
-      if (p.r > m.r * 1.02) {
+      if (p.r > m.r) {
         if (d < nearestD) { nearestD = d; nearestP = p; }
         // ゲーム的な万有引力：減衰を緩めて（1/d^1.5）遠くからでも捕まるように
         if (d < p.r * 12) {
@@ -758,7 +758,7 @@ function updateMover(m, dt) {
   const pullRange = m.r * 2.6 + 50;
   for (const deb of debris) {
     if (deb.dead) continue;
-    if (m.r <= deb.r * 1.1) continue;
+    if (m.r <= deb.r) continue;
     const dp = deb.pos;
     if (Math.abs(dp.x - m.pos.x) > pullRange || Math.abs(dp.z - m.pos.z) > pullRange || Math.abs(dp.y - m.pos.y) > pullRange) continue;
     const dd = dp.distanceToSquared(m.pos);
@@ -831,12 +831,12 @@ function updateBotAI(m, now) {
   }
 
   // 3) 飲み込める惑星に向かう（大きくなったら星を狩る）
-  if (m.state === 'fly' || (m.planet && m.r > m.planet.r * 1.02)) {
+  if (m.state === 'fly' || (m.planet && m.r > m.planet.r)) {
     let tp = null, tpd = Infinity;
     for (const p of planets) {
       if (p.dead) continue;
       const d = p.center.distanceTo(m.pos);
-      if (m.r > p.r * 1.05 && d < 4000 && d < tpd) { tp = p; tpd = d; }
+      if (m.r > p.r && d < 4000 && d < tpd) { tp = p; tpd = d; }
     }
     if (tp) {
       m.aiTarget.copy(tp.center);
@@ -849,7 +849,7 @@ function updateBotAI(m, now) {
   let best = null, bestScore = 0;
   for (let i = 0; i < debris.length; i += 2) {
     const deb = debris[i];
-    if (deb.dead || m.r <= deb.r * 1.1) continue;
+    if (deb.dead || m.r <= deb.r) continue;
     if (m.state === 'walk' && deb.planet !== m.planet) continue;
     const d = deb.pos.distanceTo(m.pos);
     if (d < 1400) {
