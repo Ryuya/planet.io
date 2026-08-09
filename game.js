@@ -642,10 +642,12 @@ function updateMover(m, dt) {
     const gravMul = 1 + Math.min(m.flyIdle * 0.9, 3.5);
     const gravCap = (active && !m.dropping) ? 350 : 900;
     let nearestP = null, nearestD = Infinity, influenced = false;
+    let nearestAnyP = null, nearestAnyD = Infinity;
     for (const p of planets) {
       if (p.dead) continue;
       TMP_A.copy(p.center).sub(m.pos);
       const d = Math.max(TMP_A.length(), 1);
+      if (d - p.r < nearestAnyD) { nearestAnyD = d - p.r; nearestAnyP = p; }
       if (p.r > m.r * 1.02) {
         if (d < nearestD) { nearestD = d; nearestP = p; }
         // ゲーム的な万有引力：減衰を緩めて（1/d^1.5）遠くからでも捕まるように
@@ -660,19 +662,30 @@ function updateMover(m, dt) {
           break;
         }
       } else {
-        // 小さい星は接触で飲み込む
-        if (d < m.r + p.r * 0.7) drainPlanet(m, p, dt);
+        // 小さい星は接触で飲み込む（触れれば OK、食べている間は離れにくく）
+        if (d < m.r + p.r * 0.95) {
+          drainPlanet(m, p, dt);
+          m.vel.multiplyScalar(Math.pow(0.25, dt));
+        }
       }
     }
 
     if (m.state === 'fly') {
       const canLand = !!nearestP;
-      if (m.dropping && canLand) {
-        // ヒップドロップ：最寄りの星へ一直線に急降下
-        const dropSpeed = maxV * 4 + 500;
-        TMP_A.copy(nearestP.center).sub(m.pos).normalize();
-        m.vel.copy(TMP_A).multiplyScalar(dropSpeed);
-        if (Math.random() < 0.6) burst(m.pos, 0xffe9a8, 1, 80);
+      if (m.dropping && nearestAnyP) {
+        // ヒップドロップ：一番近い星へ一直線に急降下。
+        // 大きい星なら着地、小さい星なら衝突してそのまま吸収が始まる
+        TMP_A.copy(nearestAnyP.center).sub(m.pos);
+        const td = Math.max(TMP_A.length(), 1);
+        if (nearestAnyP.r <= m.r * 1.02 && td < m.r + nearestAnyP.r * 0.9) {
+          // 獲物に接触 → ドロップ終了、その場で吸収
+          m.dropping = false;
+          m.vel.multiplyScalar(0.1);
+        } else {
+          const dropSpeed = maxV * 4 + 500;
+          m.vel.copy(TMP_A).multiplyScalar(dropSpeed / td);
+          if (Math.random() < 0.6) burst(m.pos, 0xffe9a8, 1, 80);
+        }
       } else {
         m.dropping = false;
         // 入力中はフルコントロール、放置時のみ減衰
@@ -852,7 +865,8 @@ function resolveEating() {
       if (big.r <= small.r * EAT_RATIO) continue;
       if (small.protect > 0) continue;
       const d = a.pos.distanceTo(b.pos);
-      if (d < big.r - small.r * 0.25) {
+      // agar.io 式：相手の中心を飲み込んだら吸収
+      if (d < big.r) {
         small.dead = true;
         grow(big, massOf(small.r) * 0.82);
         big.eaten++;
@@ -888,12 +902,25 @@ function maintainWorld(dt) {
     }
   }
 
+  let biggest = 0;
+  for (const m of movers) biggest = Math.max(biggest, m.r);
+
   if (planets.length < PLANET_COUNT - 2) {
-    let biggest = 0;
-    for (const m of movers) biggest = Math.max(biggest, m.r);
     const r = clamp(biggest * rand(1.15, 1.5), 180, 900);
     const spot = findPlanetSpot(r);
     spawnPlanet(r, spot.x, spot.z);
+  }
+
+  // 常に「今の最大プレイヤーより大きい星」が最低1つは存在するようにする
+  // （ないと引力ゼロで宙に浮いたままになる。ブラックホール級は例外＝頂点）
+  if (biggest < BLACKHOLE_R) {
+    const hasLandable = planets.some(p => !p.dead && p.r > biggest * 1.15);
+    if (!hasLandable) {
+      const r = clamp(biggest * rand(1.3, 1.6), 200, 900);
+      const spot = findPlanetSpot(r);
+      spawnPlanet(r, spot.x, spot.z);
+      announce('🪐 新しい大きな惑星が現れた！');
+    }
   }
 
   const botCount = movers.filter(m => m.bot).length;
