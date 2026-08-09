@@ -26,8 +26,10 @@ const PLANET_COUNT = 16;
 const BOT_COUNT = 12;
 const FREE_DEBRIS_TARGET = 450;
 const JUMP_CD = 5;             // ジャンプのクールタイム（秒）
-const WALL_TTL = 7;            // 軌跡の壁の寿命（秒）
+const WALL_TTL = 9;            // 軌跡の壁の寿命（秒）
 const WALL_MIN_R = 20;         // 壁を使える最小サイズ
+const HOOK_CD = 6;             // グラップラーのクールタイム（秒）
+const LAND_RATIO = 0.35;       // 自分の何倍以上の星に着地できるか
 const GRAV_K = 150;            // 惑星表面での引力加速度
 const EAT_RATIO = 1.12;
 const PLAYER_START_R = 12;
@@ -231,6 +233,8 @@ const sndDeath = () => { beep(300, 0.5, 'sawtooth', 0.1); beep(150, 0.8, 'sine',
 const sndJump = () => beep(500, 0.18, 'square', 0.05);
 const sndLand = () => beep(160, 0.15, 'sine', 0.08);
 const sndDrop = () => { beep(600, 0.12, 'square', 0.06); beep(320, 0.25, 'sawtooth', 0.06); };
+const sndHook = () => beep(700, 0.1, 'square', 0.06);
+const sndLatch = () => { beep(400, 0.1, 'sine', 0.07); beep(800, 0.15, 'triangle', 0.06); };
 
 // ---------- ゲーム状態 ----------
 let planets = [];
@@ -250,6 +254,7 @@ let keyBoost = false;
 let isTouch = false;
 let jumpRequested = false;
 let dropRequested = false;
+let hookRequested = false;
 
 let lastPointerActivity = 0;
 canvas.addEventListener('pointermove', e => {
@@ -274,6 +279,7 @@ const KEYMAP = {
 window.addEventListener('keydown', e => {
   if (e.code === 'Space') { keyBoost = true; e.preventDefault(); }
   if (e.code === 'KeyM') muted = !muted;
+  if (e.code === 'KeyQ') hookRequested = true;
   const k = KEYMAP[e.code];
   if (k) { keys[k] = true; e.preventDefault(); }
 });
@@ -286,12 +292,14 @@ window.addEventListener('keyup', e => {
 const boostBtn = document.getElementById('boostBtn');
 const dropBtn = document.getElementById('dropBtn');
 const wallBtn = document.getElementById('wallBtn');
+const hookBtn = document.getElementById('hookBtn');
 let btnBoost = false;
 let btnWall = false;
 function showTouchButtons(show) {
   boostBtn.classList.toggle('hidden', !show);
   dropBtn.classList.toggle('hidden', !show);
   wallBtn.classList.toggle('hidden', !show);
+  hookBtn.classList.toggle('hidden', !show);
 }
 window.addEventListener('touchstart', () => {
   if (!isTouch) { isTouch = true; if (gameState === 'playing') showTouchButtons(true); }
@@ -300,6 +308,7 @@ boostBtn.addEventListener('pointerdown', e => { btnBoost = true; boostBtn.classL
 window.addEventListener('pointerup', () => { btnBoost = false; boostBtn.classList.remove('pressed'); btnWall = false; wallBtn.classList.remove('pressed'); });
 dropBtn.addEventListener('pointerdown', e => { dropRequested = true; e.stopPropagation(); e.preventDefault(); });
 wallBtn.addEventListener('pointerdown', e => { btnWall = true; wallBtn.classList.add('pressed'); e.stopPropagation(); e.preventDefault(); });
+hookBtn.addEventListener('pointerdown', e => { hookRequested = true; e.stopPropagation(); e.preventDefault(); });
 
 const raycaster = new THREE.Raycaster();
 const ndc = new THREE.Vector2();
@@ -417,6 +426,8 @@ function createMover(opts) {
     dropping: false,
     walling: false,
     lastWallPos: null,
+    hook: null,        // {state:'fly'|'latched', target, pos, age}
+    hookCd: 0,
     dead: false,
     maxR: opts.r,
     eaten: 0,
@@ -585,18 +596,21 @@ function drainPlanet(m, p, dt) {
   const drain = (26 + p.r * 0.35) * dt;
   const before = massOf(p.r);
   p.r = Math.max(0, p.r - drain);
-  grow(m, (before - massOf(p.r)) * 0.4);
+  grow(m, (before - massOf(p.r)) * 0.5);
   if (Math.random() < 0.4) {
     TMP_A.copy(randomDir3()).multiplyScalar(p.r).add(p.center);
     burst(TMP_A, hslToHex(p.hue, 55, 55), 1, 200);
   }
   if (p.r < 14) {
     p.dead = true;
-    grow(m, massOf(p.r) * 0.4);
+    grow(m, massOf(p.r) * 0.5);
     addStuck(m, '🪐', clamp(m.r * 0.2, 8, 40));
     m.eaten++;
     burst(p.center, hslToHex(p.hue, 55, 55), 22, 260);
-    if (m === player) sndEatBig();
+    if (m === player) {
+      sndEatBig();
+      if (planets.every(pp => pp.dead)) announce('🌌 全ての惑星を飲み込んだ！この銀河はあなたのものだ');
+    }
     // この星の上にいた者は宇宙へ放り出される
     for (const o of movers) {
       if (!o.dead && o.planet === p) {
@@ -614,6 +628,7 @@ function updateMover(m, dt) {
   if (m.dead) return;
   m.protect = Math.max(0, m.protect - dt);
   m.jumpCooldown = Math.max(0, m.jumpCooldown - dt);
+  m.hookCd = Math.max(0, m.hookCd - dt);
 
   let maxV = maxSpeedFor(m.r);
   const boosting = m.boost && m.r > PLAYER_START_R * 0.9;
@@ -675,8 +690,18 @@ function updateMover(m, dt) {
           break;
         }
       } else {
-        // 小さい星は接触で飲み込む（触れれば OK、食べている間は離れにくく）
-        if (d < m.r + p.r * 0.95) {
+        // 小さい星：弱い引力があり、ある程度の大きさなら着地して乗ったまま飲み込める
+        if (d < p.r * 4) {
+          const acc = Math.min(120 * (p.r * p.r) / (d * d), 180);
+          m.vel.addScaledVector(TMP_A.multiplyScalar(1 / d), acc * dt);
+        }
+        if (p.r > m.r * LAND_RATIO) {
+          if (d < p.r + m.r * SINK) {
+            landOn(m, p);
+            break;
+          }
+        } else if (d < m.r + p.r * 0.95) {
+          // 小さすぎる星は触れるだけで飲み込む
           drainPlanet(m, p, dt);
           m.vel.multiplyScalar(Math.pow(0.25, dt));
         }
@@ -690,8 +715,8 @@ function updateMover(m, dt) {
         // 大きい星なら着地、小さい星なら衝突してそのまま吸収が始まる
         TMP_A.copy(nearestAnyP.center).sub(m.pos);
         const td = Math.max(TMP_A.length(), 1);
-        if (nearestAnyP.r <= m.r * 1.02 && td < m.r + nearestAnyP.r * 0.9) {
-          // 獲物に接触 → ドロップ終了、その場で吸収
+        if (nearestAnyP.r <= m.r * LAND_RATIO && td < m.r + nearestAnyP.r * 0.9) {
+          // 着地できない極小の星に接触 → ドロップ終了、その場で吸収
           m.dropping = false;
           m.vel.multiplyScalar(0.1);
         } else {
@@ -799,8 +824,9 @@ function updateBotAI(m, now) {
     m.aiTarget.copy(prey.pos);
     m.hasTarget = true;
     m.boost = m.r > 40 && Math.random() < 0.3;
-    // 大物 Bot は獲物を壁で囲おうとする
+    // 大物 Bot は獲物を壁で囲い、グラップラーも使う
     m.walling = m.r > 60 && m.r > prey.r * 1.4 && Math.random() < 0.5;
+    if (m.hookCd <= 0 && !m.hook && m.r > prey.r * 1.4 && Math.random() < 0.3) fireHook(m, null);
     return;
   }
 
@@ -868,6 +894,77 @@ function botJump(m, targetPlanet) {
   m.jumpCooldown = JUMP_CD;
 }
 
+// ---------- グラップラー ----------
+function fireHook(m, ray) {
+  if (m.hookCd > 0 || m.hook || m.dead) return;
+  const range = m.r * 6 + 400;
+  // 射程内の「自分より小さい相手」から狙いに一番近いものを選ぶ
+  let target = null, bestScore = Infinity;
+  for (const o of movers) {
+    if (o === m || o.dead || o.protect > 0) continue;
+    if (m.r <= o.r * EAT_RATIO) continue;
+    const d = o.pos.distanceTo(m.pos);
+    if (d > range) continue;
+    let score = d;
+    if (ray) {
+      // ポインタの向きに近い相手を優先（レイからの垂直距離）
+      TMP_A.copy(o.pos).sub(ray.origin);
+      const along = TMP_A.dot(ray.direction);
+      if (along > 0) {
+        TMP_B.copy(ray.direction).multiplyScalar(along);
+        score = TMP_A.sub(TMP_B).length() * 0.8 + d * 0.2;
+      }
+    }
+    if (score < bestScore) { bestScore = score; target = o; }
+  }
+  if (!target) {
+    m.hookCd = 1; // 空振りは短い CD
+    if (m === player) beep(200, 0.1, 'sine', 0.05);
+    return;
+  }
+  m.hook = { state: 'fly', target, pos: m.pos.clone(), age: 0 };
+  m.hookCd = HOOK_CD;
+  if (m === player) sndHook();
+}
+
+function updateHooks(dt) {
+  for (const m of movers) {
+    if (m.dead || !m.hook) continue;
+    const h = m.hook;
+    const t = h.target;
+    h.age += dt;
+    if (t.dead || t.protect > 0) { m.hook = null; continue; }
+
+    if (h.state === 'fly') {
+      // フックがターゲットへ飛んでいく（軽くホーミング）
+      TMP_A.copy(t.pos).sub(h.pos);
+      const d = TMP_A.length();
+      if (d < t.r + 24) {
+        h.state = 'latched';
+        h.age = 0;
+        if (t.state === 'walk') toFly(t, V().copy(m.pos).sub(t.pos).normalize().multiplyScalar(200));
+        if (m === player || t === player) sndLatch();
+      } else if (h.age > 1.0) {
+        m.hook = null; // ミス
+      } else {
+        h.pos.addScaledVector(TMP_A.multiplyScalar(1 / d), 1700 * dt);
+      }
+    } else {
+      // 命中：巻き取る
+      h.pos.copy(t.pos);
+      const dd = m.pos.distanceTo(t.pos);
+      if (h.age > 3 || dd > m.r * 6 + 700) { m.hook = null; continue; }
+      if (t.state === 'walk') toFly(t, V().copy(m.pos).sub(t.pos).normalize().multiplyScalar(200));
+      TMP_A.copy(m.pos).sub(t.pos).normalize();
+      t.vel.addScaledVector(TMP_A, 1500 * dt);
+      const reelMax = 700 + m.r * 0.5;
+      if (t.vel.length() > reelMax) t.vel.setLength(reelMax);
+      t.flyIdle = 0;
+      if (Math.random() < 0.3) burst(t.pos, 0xffffff, 1, 60);
+    }
+  }
+}
+
 // ---------- 軌跡の壁 ----------
 function removeWallAt(i) {
   const w = walls[i];
@@ -884,9 +981,9 @@ function updateWalls(dt) {
     if (m.dead || !m.walling || m.r <= WALL_MIN_R) continue;
     const loss = massOf(m.r) * 0.03 * dt;
     m.r = radiusFromMass(Math.max(massOf(WALL_MIN_R * 0.9), massOf(m.r) - loss));
-    const spacing = Math.max(m.r * 0.8, 16);
+    const spacing = Math.max(m.r * 0.7, 14);
     if (!m.lastWallPos || m.lastWallPos.distanceTo(m.pos) > spacing) {
-      walls.push({ owner: m, pos: m.pos.clone(), born: simNow, r: Math.max(m.r * 0.65, 12), _spr: null });
+      walls.push({ owner: m, pos: m.pos.clone(), born: simNow, r: Math.max(m.r * 0.75, 12), _spr: null });
       if (!m.lastWallPos) m.lastWallPos = new THREE.Vector3();
       m.lastWallPos.copy(m.pos);
     }
@@ -976,6 +1073,7 @@ function resolveEating() {
 
 // ---------- 世界の維持 ----------
 let maintainTimer = 0;
+let galaxyRebirth = 0;
 function maintainWorld(dt) {
   maintainTimer -= dt;
   if (maintainTimer > 0) return;
@@ -998,32 +1096,41 @@ function maintainWorld(dt) {
   let biggest = 0;
   for (const m of movers) biggest = Math.max(biggest, m.r);
 
-  if (planets.length < PLANET_COUNT - 2) {
-    const r = clamp(biggest * rand(1.15, 1.5), 180, 900);
+  // 惑星の補充は固定サイズ分布（どんな星にも着地できるので、
+  // 大きくなれば存在する全ての惑星を飲み込める）。
+  // 王者が育ちすぎたら補充を止めて「銀河を食い尽くす」エンドゲームへ
+  const endgame = biggest >= 500;
+  if (!endgame && planets.length < PLANET_COUNT - 2) {
+    const roll = Math.random();
+    const r = roll < 0.4 ? rand(90, 200) : roll < 0.75 ? rand(200, 340) : rand(340, 540);
     const spot = findPlanetSpot(r);
     spawnPlanet(r, spot.x, spot.z);
   }
 
-  // 常に「今の最大プレイヤーより大きい星」が最低1つは存在するようにする
-  // （ないと引力ゼロで宙に浮いたままになる。ブラックホール級は例外＝頂点）
-  if (biggest < BLACKHOLE_R) {
-    const hasLandable = planets.some(p => !p.dead && p.r > biggest * 1.15);
-    if (!hasLandable) {
-      const r = clamp(biggest * rand(1.3, 1.6), 200, 900);
-      const spot = findPlanetSpot(r);
-      spawnPlanet(r, spot.x, spot.z);
-      announce('🪐 新しい大きな惑星が現れた！');
-    }
-  }
-
   // 「食べ頃」の星（自分より小さい星）も常に供給する
-  if (biggest > 120 && planets.length < PLANET_COUNT + 6) {
+  if (!endgame && biggest > 120 && planets.length < PLANET_COUNT + 6) {
     const snacks = planets.filter(p => !p.dead && p.r < biggest * 0.95 && p.r > biggest * 0.25).length;
     if (snacks < 3) {
       const r = clamp(biggest * rand(0.4, 0.8), 80, 700);
       const spot = findPlanetSpot(r);
       spawnPlanet(r, spot.x, spot.z);
     }
+  }
+
+  // 銀河が食い尽くされたら、しばらくして新しい銀河が生まれる
+  if (planets.length === 0) {
+    galaxyRebirth += 1;
+    if (galaxyRebirth >= 12) {
+      galaxyRebirth = 0;
+      for (let i = 0; i < PLANET_COUNT; i++) {
+        const r = i < 6 ? rand(90, 200) : i < 11 ? rand(200, 340) : rand(340, 540);
+        const spot = findPlanetSpot(r);
+        spawnPlanet(r, spot.x, spot.z);
+      }
+      announce('✨ 新しい銀河が生まれた！');
+    }
+  } else {
+    galaxyRebirth = 0;
   }
 
   const botCount = movers.filter(m => m.bot).length;
@@ -1226,6 +1333,38 @@ function syncScene(dt) {
     obj.visible = !(m.protect > 0 && Math.sin(simNow * 12) > 0.3);
   }
 
+  // グラップラーのライン
+  for (const m of movers) {
+    if (m.dead) continue;
+    if (m.hook) {
+      if (!m._hookLine) {
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(6), 3));
+        const mat = new THREE.LineBasicMaterial({ color: m.color, transparent: true, opacity: 0.9 });
+        m._hookLine = new THREE.Line(geo, mat);
+        m._hookLine.frustumCulled = false;
+        m._hookLine.userData.cleanup = [geo, mat];
+        scene.add(m._hookLine);
+        disposables.push({ ent: m, obj: m._hookLine });
+        m._hookTip = new THREE.Sprite(emojiMaterial('🪝'));
+        scene.add(m._hookTip);
+        disposables.push({ ent: m, obj: m._hookTip });
+      }
+      m._hookLine.visible = true;
+      m._hookTip.visible = true;
+      const arr = m._hookLine.geometry.attributes.position.array;
+      arr[0] = m.pos.x; arr[1] = m.pos.y; arr[2] = m.pos.z;
+      arr[3] = m.hook.pos.x; arr[4] = m.hook.pos.y; arr[5] = m.hook.pos.z;
+      m._hookLine.geometry.attributes.position.needsUpdate = true;
+      m._hookTip.position.copy(m.hook.pos);
+      const hs = clamp(m.r * 0.6, 14, 50);
+      m._hookTip.scale.set(hs, hs, 1);
+    } else if (m._hookLine) {
+      m._hookLine.visible = false;
+      m._hookTip.visible = false;
+    }
+  }
+
   // 軌跡の壁
   for (const w of walls) {
     if (!w._spr) {
@@ -1354,6 +1493,7 @@ function update(dt) {
     player.walling = keys.e || btnWall;
 
     const ray = pointerRay();
+    if (hookRequested) { fireHook(player, ray); hookRequested = false; }
     if (player.state === 'walk' && player.planet) {
       const p = player.planet;
       const R = p.r + player.r * SINK;
@@ -1416,12 +1556,14 @@ function update(dt) {
   } else {
     jumpRequested = false;
     dropRequested = false;
+    hookRequested = false;
   }
 
   for (const m of movers) {
     if (m.bot) updateBotAI(m, simNow);
     updateMover(m, dt);
   }
+  updateHooks(dt);
   updateWalls(dt);
   resolveEating();
   maintainWorld(dt);
@@ -1452,6 +1594,17 @@ function updateHud(dt) {
   } else {
     jl.textContent = 'ジャンプ ✅';
     jl.className = '';
+  }
+  const hl = document.getElementById('hookLabel');
+  if (player.hook) {
+    hl.textContent = '🪝 巻き取り中…';
+    hl.className = '';
+  } else if (player.hookCd > 0) {
+    hl.textContent = `🪝 フック ⏳ ${Math.ceil(player.hookCd)}秒`;
+    hl.className = 'cd';
+  } else {
+    hl.textContent = '🪝 フック ✅ (Q)';
+    hl.className = '';
   }
 
   const ranked = movers.filter(m => !m.dead).sort((a, b) => b.r - a.r).slice(0, 8);
